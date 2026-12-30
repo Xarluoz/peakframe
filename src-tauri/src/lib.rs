@@ -51,6 +51,15 @@ pub fn run() {
             let st = handle.state::<AppState>();
             let cfg = st.settings.lock().clone();
 
+            // Show main window immediately unless launched at Windows boot with --tray
+            let launch_in_tray = std::env::args().any(|a| a == "--tray");
+            if !launch_in_tray {
+                if let Some(main_win) = handle.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
+
             // Scan destination folder asynchronously so PeakFrame's window opens instantaneously!
             let scan_handle = handle.clone();
             let scan_folder = cfg.storage.destination_folder.clone();
@@ -248,6 +257,7 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::get_system_capabilities,
+            commands::install_ffmpeg,
             commands::get_running_apps,
             commands::inspect_storage,
             commands::get_capture_status,
@@ -262,7 +272,9 @@ pub fn run() {
             commands::rename_clip,
             commands::delete_clip,
             commands::trim_clip,
+            commands::get_clip_audio_tracks,
             commands::get_clip_waveform,
+            commands::extract_audio_track_preview,
             commands::compress_clip_for_discord,
             commands::upload_clip_to_discord,
             commands::copy_clip_to_clipboard,

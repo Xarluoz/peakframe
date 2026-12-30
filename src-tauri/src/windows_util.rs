@@ -260,30 +260,63 @@ pub fn list_running_apps() -> Vec<RunningAppInfo> {
     Vec::new()
 }
 
-/// Resolves a target process PID + display label for true Per-Application WASAPI process loopback.
-pub fn find_pid_for_target_app(target_app: Option<&str>) -> Option<(u32, String)> {
-    let target = target_app.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(t) = target {
-        if t.eq_ignore_ascii_case("__foreground__") {
-            return active_window_pid_and_name();
+/// Resolves one or more target process PIDs + display labels for Per-Application WASAPI loopback.
+pub fn find_pids_for_target_apps(
+    target_apps: &[String],
+    fallback_target_app: Option<&str>,
+) -> Vec<(u32, String)> {
+    let mut requested: Vec<&str> = target_apps
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if requested.is_empty() {
+        if let Some(fb) = fallback_target_app.map(str::trim).filter(|s| !s.is_empty()) {
+            requested.push(fb);
         }
-        let low = t.to_ascii_lowercase();
-        let apps = list_running_apps();
-        if let Some(found) = apps.iter().find(|a| {
-            a.process_name.eq_ignore_ascii_case(t)
-                || a.title.eq_ignore_ascii_case(t)
+    }
+    if requested.is_empty() {
+        if let Some((pid, name)) = active_window_pid_and_name() {
+            let clean = crate::settings::clean_game_name(name.trim_end_matches(".exe"));
+            return vec![(pid, clean)];
+        }
+        return Vec::new();
+    }
+
+    let running = list_running_apps();
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut results = Vec::new();
+
+    for target in requested {
+        if target.eq_ignore_ascii_case("__foreground__") {
+            if let Some((pid, name)) = active_window_pid_and_name() {
+                if seen_pids.insert(pid) {
+                    let clean = crate::settings::clean_game_name(name.trim_end_matches(".exe"));
+                    results.push((pid, clean));
+                }
+            }
+            continue;
+        }
+        let low = target.to_ascii_lowercase();
+        if let Some(found) = running.iter().find(|a| {
+            a.process_name.eq_ignore_ascii_case(target)
+                || a.title.eq_ignore_ascii_case(target)
                 || a.process_name.to_ascii_lowercase().contains(&low)
                 || a.title.to_ascii_lowercase().contains(&low)
         }) {
-            return Some((found.pid, found.title.clone()));
+            if seen_pids.insert(found.pid) {
+                let label = crate::settings::clean_game_name(&found.title);
+                results.push((found.pid, label));
+            }
         }
-        return None;
     }
-    active_window_pid_and_name()
+
+    results
 }
 
 /// Registers or removes PeakFrame from Windows startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
-pub fn set_auto_start_windows(enabled: bool) -> Result<(), String> {
+pub fn set_auto_start_windows(enabled: bool, start_in_tray: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let subkey: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
@@ -311,7 +344,11 @@ pub fn set_auto_start_windows(enabled: bool) -> Result<(), String> {
             let res = if enabled {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("Failed to resolve executable path: {e}"))?;
-                let cmd = format!("\"{}\"", exe.to_string_lossy());
+                let cmd = if start_in_tray {
+                    format!("\"{}\" --tray", exe.to_string_lossy())
+                } else {
+                    format!("\"{}\"", exe.to_string_lossy())
+                };
                 let wide_val: Vec<u16> = OsStr::new(&cmd)
                     .encode_wide()
                     .chain(std::iter::once(0))
@@ -345,7 +382,7 @@ pub fn set_auto_start_windows(enabled: bool) -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = enabled;
+        let _ = (enabled, start_in_tray);
         Ok(())
     }
 }

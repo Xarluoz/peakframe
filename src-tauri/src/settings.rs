@@ -83,6 +83,18 @@ pub fn game_icons_dir() -> PathBuf {
     dir
 }
 
+pub fn ffmpeg_bin_dir() -> PathBuf {
+    let dir = app_data_dir().join("bin");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn audio_preview_dir() -> PathBuf {
+    let dir = app_data_dir().join("audio_preview");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn models_dir() -> PathBuf {
     static MODELS_DIR: OnceLock<PathBuf> = OnceLock::new();
     MODELS_DIR
@@ -190,6 +202,20 @@ pub fn normalize_settings(settings: &mut AppSettings) {
     settings.capture.bitrate_mbps = settings.capture.bitrate_mbps.clamp(2, 120);
     settings.capture.system_volume = settings.capture.system_volume.clamp(0.0, 2.0);
     settings.capture.mic_volume = settings.capture.mic_volume.clamp(0.0, 2.0);
+    // Migrate legacy single target_app into target_apps and deduplicate
+    if settings.capture.target_apps.is_empty() {
+        if let Some(ref legacy) = settings.capture.target_app {
+            let trimmed = legacy.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("__foreground__") {
+                settings.capture.target_apps.push(trimmed.to_string());
+            }
+        }
+    }
+    let mut seen_apps = std::collections::HashSet::new();
+    settings.capture.target_apps.retain(|a| {
+        let t = a.trim();
+        !t.is_empty() && seen_apps.insert(t.to_ascii_lowercase())
+    });
     if settings.capture.gamepad_combo.trim().is_empty() {
         settings.capture.gamepad_combo = "LB+RB+Back".to_string();
     }
@@ -225,7 +251,7 @@ pub fn normalize_settings(settings: &mut AppSettings) {
     if crate::speech::is_valid_model_id(&canonical_model) {
         settings.auto_clip.voice_command_model = canonical_model;
     } else {
-        settings.auto_clip.voice_command_model = "moonshine-base-en".to_string();
+        settings.auto_clip.voice_command_model = "whisper-base-en".to_string();
     }
     settings
         .auto_clip
@@ -429,7 +455,7 @@ mod tests {
         assert_eq!(s.notifications.margin_px, 0);
         assert_eq!(s.notifications.sound_volume, 1.0);
         assert_eq!(s.storage.filename_template, "{game}_{yyyy-MM-dd}_{HH-mm-ss}");
-        assert_eq!(s.auto_clip.voice_command_model, "moonshine-base-en");
+        assert_eq!(s.auto_clip.voice_command_model, "whisper-base-en");
         assert_eq!(s.auto_clip.voice_command_language, "auto");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "peakframe"
-version = "1.0.0"
+version = "1.1.0"
 description = "PeakFrame — Lightweight Windows game clip capture, auto-clip, trim, save, and share application"
 authors = ["PeakFrame"]
 edition = "2021"

@@ -246,7 +246,7 @@ pub struct BufferSession {
     backend: String,
     duration_seconds: u32,
     audio_mode: AudioMode,
-    sys_audio: Option<AudioRamRing>,
+    app_audios: Vec<(String, AudioRamRing)>,
     mic_audio: Option<AudioRamRing>,
     audio_status: String,
 }
@@ -254,7 +254,7 @@ pub struct BufferSession {
 pub struct ManualSession {
     process: Child,
     temp_video: PathBuf,
-    sys_audio: Option<ManualPcmRecorder>,
+    app_audios: Vec<(String, ManualPcmRecorder)>,
     mic_audio: Option<ManualPcmRecorder>,
     audio_mode: AudioMode,
     started_at: Instant,
@@ -321,7 +321,7 @@ impl CaptureManager {
                 let vr = b.video_ring.lock();
                 (vr.gop_count(), vr.buffered_seconds(), vr.ram_bytes())
             };
-            let audio_bytes = b.sys_audio.as_ref().map(|a| a.ram_bytes()).unwrap_or(0)
+            let audio_bytes: usize = b.app_audios.iter().map(|(_, a)| a.ram_bytes()).sum::<usize>()
                 + b.mic_audio.as_ref().map(|m| m.ram_bytes()).unwrap_or(0);
             let total_mb = ((vid_bytes + audio_bytes) as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
             let tel = b.telemetry.lock().clone();
@@ -430,38 +430,38 @@ impl CaptureManager {
         // Start completely decoupled RAM audio ring buffers (buffer + 8s safety margin)
         let ring_secs = duration + 8;
         let mut status_parts = Vec::new();
-        let sys_audio = if settings.capture.audio_mode == AudioMode::PerApp {
-            if let Some((pid, app_name)) =
-                crate::windows_util::find_pid_for_target_app(settings.capture.target_app.as_deref())
-            {
+        let mut app_audios: Vec<(String, AudioRamRing)> = Vec::new();
+
+        if settings.capture.audio_mode == AudioMode::PerApp {
+            let targets = crate::windows_util::find_pids_for_target_apps(
+                &settings.capture.target_apps,
+                settings.capture.target_app.as_deref(),
+            );
+            for (pid, app_name) in targets {
                 match AudioRamRing::start_process_loopback(
                     pid,
-                    app_name,
+                    app_name.clone(),
                     ring_secs,
                     settings.capture.system_volume,
                 ) {
                     Ok(h) => {
-                        status_parts.push(h.label.clone());
-                        Some(h)
+                        status_parts.push(app_name.clone());
+                        app_audios.push((app_name, h));
                     }
                     Err(e) => {
-                        status_parts.push(format!("Per-App fallback ({e})"));
-                        AudioRamRing::start_loopback(
-                            settings.capture.output_device.clone(),
-                            ring_secs,
-                            settings.capture.system_volume,
-                        )
-                        .ok()
+                        status_parts.push(format!("{app_name} err ({e})"));
                     }
                 }
-            } else {
-                status_parts.push("Per-App target not found — using System Loopback".to_string());
-                AudioRamRing::start_loopback(
+            }
+            if app_audios.is_empty() {
+                status_parts.push("Per-App fallback: System".to_string());
+                if let Ok(h) = AudioRamRing::start_loopback(
                     settings.capture.output_device.clone(),
                     ring_secs,
                     settings.capture.system_volume,
-                )
-                .ok()
+                ) {
+                    app_audios.push(("Game Audio".to_string(), h));
+                }
             }
         } else {
             match AudioRamRing::start_loopback(
@@ -471,14 +471,13 @@ impl CaptureManager {
             ) {
                 Ok(h) => {
                     status_parts.push(format!("System: {}", h.label));
-                    Some(h)
+                    app_audios.push(("Game Audio".to_string(), h));
                 }
                 Err(e) => {
                     status_parts.push(format!("System off ({e})"));
-                    None
                 }
             }
-        };
+        }
 
         let want_mic = matches!(
             settings.capture.audio_mode,
@@ -515,7 +514,7 @@ impl CaptureManager {
         ) {
             Ok(res) => res,
             Err(e) => {
-                if let Some(a) = sys_audio {
+                for (_, a) in app_audios {
                     a.stop();
                 }
                 if let Some(m) = mic_audio {
@@ -607,7 +606,7 @@ impl CaptureManager {
             backend,
             duration_seconds: duration,
             audio_mode: settings.capture.audio_mode.clone(),
-            sys_audio,
+            app_audios,
             mic_audio,
             audio_status: status_parts.join(" · "),
         });
@@ -633,7 +632,7 @@ impl CaptureManager {
             if let Some(j) = b.stderr_join.take() {
                 let _ = j.join();
             }
-            if let Some(a) = b.sys_audio {
+            for (_, a) in b.app_audios {
                 a.stop();
             }
             if let Some(m) = b.mic_audio {
@@ -680,7 +679,6 @@ impl CaptureManager {
         let _ = fs::create_dir_all(&work_dir);
         let stamp = uuid::Uuid::new_v4().to_string();
         let temp_ts = work_dir.join(format!("snap_{stamp}.ts"));
-        let temp_sys = work_dir.join(format!("snap_{stamp}_sys.pcm"));
         let temp_mic = work_dir.join(format!("snap_{stamp}_mic.pcm"));
 
         // Write RAM video GOP snapshot to temp .ts
@@ -693,11 +691,16 @@ impl CaptureManager {
         }
 
         // Snapshot exact matching wall-clock [t_start .. t_end] from RAM audio rings!
-        let has_sys = b
-            .sys_audio
-            .as_ref()
-            .and_then(|a| a.write_window_pcm(t_start, t_end, &temp_sys).ok())
-            .unwrap_or(false);
+        let mut app_pcms: Vec<(String, PathBuf)> = Vec::new();
+        for (idx, (label, ring)) in b.app_audios.iter().enumerate() {
+            let pcm_path = work_dir.join(format!("snap_{stamp}_app_{idx}.pcm"));
+            let ok = ring.write_window_pcm(t_start, t_end, &pcm_path).unwrap_or(false);
+            if ok && pcm_path.exists() {
+                app_pcms.push((label.clone(), pcm_path));
+            } else {
+                let _ = fs::remove_file(&pcm_path);
+            }
+        }
         let has_mic = b
             .mic_audio
             .as_ref()
@@ -707,7 +710,7 @@ impl CaptureManager {
         let out_path = settings::format_clip_output_path(settings, game_name.as_deref());
         let res = mux_decoupled_clip(
             &temp_ts,
-            if has_sys { Some(temp_sys.as_path()) } else { None },
+            &app_pcms,
             if has_mic { Some(temp_mic.as_path()) } else { None },
             &b.audio_mode,
             Some(b.duration_seconds as f64),
@@ -715,7 +718,9 @@ impl CaptureManager {
         );
 
         let _ = fs::remove_file(&temp_ts);
-        let _ = fs::remove_file(&temp_sys);
+        for (_, p) in &app_pcms {
+            let _ = fs::remove_file(p);
+        }
         let _ = fs::remove_file(&temp_mic);
 
         res.map(|_| out_path)
@@ -741,7 +746,6 @@ impl CaptureManager {
         let _ = fs::create_dir_all(&work_dir);
         let stamp = uuid::Uuid::new_v4().to_string();
         let temp_video = work_dir.join(format!("rec_{stamp}.ts"));
-        let temp_sys = work_dir.join(format!("rec_{stamp}_sys.pcm"));
         let temp_mic = work_dir.join(format!("rec_{stamp}_mic.pcm"));
 
         let (process, _backend) = spawn_video_only_capture(
@@ -754,47 +758,48 @@ impl CaptureManager {
         )?;
 
         let started_at = Instant::now();
-        let sys_audio = if settings.capture.audio_mode == AudioMode::PerApp {
-            if let Some((pid, app_name)) =
-                crate::windows_util::find_pid_for_target_app(settings.capture.target_app.as_deref())
-            {
-                ManualPcmRecorder::start_process_loopback(
+        let mut app_audios: Vec<(String, ManualPcmRecorder)> = Vec::new();
+        if settings.capture.audio_mode == AudioMode::PerApp {
+            let targets = crate::windows_util::find_pids_for_target_apps(
+                &settings.capture.target_apps,
+                settings.capture.target_app.as_deref(),
+            );
+            for (idx, (pid, app_name)) in targets.into_iter().enumerate() {
+                let pcm_path = work_dir.join(format!("rec_{stamp}_app_{idx}.pcm"));
+                if let Ok(rec) = ManualPcmRecorder::start_process_loopback(
                     pid,
-                    app_name,
-                    temp_sys.clone(),
+                    app_name.clone(),
+                    pcm_path,
                     settings.capture.system_volume,
                     started_at,
-                )
-                .or_else(|_| {
-                    ManualPcmRecorder::start(
-                        true,
-                        settings.capture.output_device.clone(),
-                        temp_sys,
-                        settings.capture.system_volume,
-                        started_at,
-                    )
-                })
-                .ok()
-            } else {
-                ManualPcmRecorder::start(
+                ) {
+                    app_audios.push((app_name, rec));
+                }
+            }
+            if app_audios.is_empty() {
+                let temp_sys = work_dir.join(format!("rec_{stamp}_sys.pcm"));
+                if let Ok(rec) = ManualPcmRecorder::start(
                     true,
                     settings.capture.output_device.clone(),
                     temp_sys,
                     settings.capture.system_volume,
                     started_at,
-                )
-                .ok()
+                ) {
+                    app_audios.push(("Game Audio".to_string(), rec));
+                }
             }
         } else {
-            ManualPcmRecorder::start(
+            let temp_sys = work_dir.join(format!("rec_{stamp}_sys.pcm"));
+            if let Ok(rec) = ManualPcmRecorder::start(
                 true,
                 settings.capture.output_device.clone(),
                 temp_sys,
                 settings.capture.system_volume,
                 started_at,
-            )
-            .ok()
-        };
+            ) {
+                app_audios.push(("Game Audio".to_string(), rec));
+            }
+        }
 
         let want_mic = matches!(
             settings.capture.audio_mode,
@@ -817,7 +822,7 @@ impl CaptureManager {
         self.manual = Some(ManualSession {
             process,
             temp_video,
-            sys_audio,
+            app_audios,
             mic_audio,
             audio_mode: settings.capture.audio_mode.clone(),
             started_at,
@@ -845,11 +850,13 @@ impl CaptureManager {
         };
 
         graceful_stop_ffmpeg(&mut m.process);
-        let sys_path = m.sys_audio.as_ref().map(|a| a.path.clone());
-        let mic_path = m.mic_audio.as_ref().map(|a| a.path.clone());
-        if let Some(a) = m.sys_audio {
-            a.stop();
+        let mut app_paths: Vec<(String, PathBuf)> = Vec::new();
+        for (label, rec) in m.app_audios {
+            let p = rec.path.clone();
+            rec.stop();
+            app_paths.push((label, p));
         }
+        let mic_path = m.mic_audio.as_ref().map(|a| a.path.clone());
         if let Some(mic) = m.mic_audio {
             mic.stop();
         }
@@ -859,12 +866,16 @@ impl CaptureManager {
         }
 
         let out_path = settings::format_clip_output_path(settings, m.game_name.as_deref());
-        let sys_ref = sys_path.as_deref().filter(|p| p.exists());
+        let existing_apps: Vec<(String, PathBuf)> = app_paths
+            .iter()
+            .filter(|(_, p)| p.exists())
+            .cloned()
+            .collect();
         let mic_ref = mic_path.as_deref().filter(|p| p.exists());
 
         let res = mux_decoupled_clip(
             &m.temp_video,
-            sys_ref,
+            &existing_apps,
             mic_ref,
             &m.audio_mode,
             None,
@@ -872,7 +883,7 @@ impl CaptureManager {
         );
 
         let _ = fs::remove_file(&m.temp_video);
-        if let Some(p) = sys_path {
+        for (_, p) in app_paths {
             let _ = fs::remove_file(p);
         }
         if let Some(p) = mic_path {
@@ -886,7 +897,7 @@ impl CaptureManager {
         self.stop_buffer();
         if let Some(mut m) = self.manual.take() {
             graceful_stop_ffmpeg(&mut m.process);
-            if let Some(a) = m.sys_audio {
+            for (_, a) in m.app_audios {
                 a.stop();
             }
             if let Some(mic) = m.mic_audio {
@@ -1069,7 +1080,7 @@ fn spawn_video_only_capture(
 
 fn mux_decoupled_clip(
     video_ts: &Path,
-    sys_pcm: Option<&Path>,
+    app_pcms: &[(String, PathBuf)],
     mic_pcm: Option<&Path>,
     audio_mode: &AudioMode,
     trim_tail_secs: Option<f64>,
@@ -1081,119 +1092,116 @@ fn mux_decoupled_clip(
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(video_ts);
 
+    let mut sources: Vec<(usize, String)> = Vec::new();
     let mut next_idx = 1usize;
-    let sys_idx = sys_pcm.map(|p| {
+    for (label, pcm_path) in app_pcms {
         cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"])
-            .arg(p);
-        let i = next_idx;
+            .arg(pcm_path);
+        sources.push((next_idx, label.clone()));
         next_idx += 1;
-        i
-    });
-    let mic_idx = mic_pcm.map(|p| {
+    }
+    if let Some(mp) = mic_pcm {
         cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"])
-            .arg(p);
-        let i = next_idx;
-        next_idx += 1;
-        i
-    });
+            .arg(mp);
+        sources.push((next_idx, "Microphone".to_string()));
+    }
 
-    let track_count: u32 = match (audio_mode, sys_idx, mic_idx) {
-        (AudioMode::SystemAndMicSeparate | AudioMode::PerApp, Some(si), Some(mi)) => {
-            let fc = format!(
-                "[{si}:a]asplit=2[sys_mix][sys_only];\
-                 [{mi}:a]asplit=2[mic_mix][mic_only];\
-                 [sys_mix][mic_mix]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[mixed]"
-            );
+    let want_separate = matches!(
+        audio_mode,
+        AudioMode::SystemAndMicSeparate | AudioMode::PerApp
+    );
+
+    let track_count: u32 = if sources.is_empty() {
+        cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
+        0
+    } else if sources.len() == 1 {
+        let (idx, ref label) = sources[0];
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            &format!("{idx}:a:0"),
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-metadata:s:a:0",
+            &format!("handler_name={label}"),
+            "-metadata:s:a:0",
+            &format!("title={label}"),
+            "-shortest",
+        ]);
+        1
+    } else if want_separate {
+        let mut fc_parts: Vec<String> = Vec::new();
+        let mut mix_inputs = String::new();
+        for (k, (idx, _)) in sources.iter().enumerate() {
+            fc_parts.push(format!("[{idx}:a]asplit=2[m{k}][t{k}]"));
+            mix_inputs.push_str(&format!("[m{k}]"));
+        }
+        fc_parts.push(format!(
+            "{mix_inputs}amix=inputs={}:duration=first:normalize=0:dropout_transition=0[mixed]",
+            sources.len()
+        ));
+        let fc = fc_parts.join(";");
+        cmd.args(["-filter_complex", &fc, "-map", "0:v:0", "-map", "[mixed]"]);
+        for k in 0..sources.len() {
+            cmd.args(["-map", &format!("[t{k}]")]);
+        }
+        cmd.args([
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-metadata:s:a:0",
+            "handler_name=Mixed Audio",
+            "-metadata:s:a:0",
+            "title=Mixed Audio",
+        ]);
+        for (k, (_, label)) in sources.iter().enumerate() {
+            let out_idx = k + 1;
             cmd.args([
-                "-filter_complex",
-                &fc,
-                "-map",
-                "0:v:0",
-                "-map",
-                "[mixed]",
-                "-map",
-                "[sys_only]",
-                "-map",
-                "[mic_only]",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-metadata:s:a:0",
-                "handler_name=Mixed Audio",
-                "-metadata:s:a:1",
-                "handler_name=Game Audio",
-                "-metadata:s:a:2",
-                "handler_name=Microphone",
-                "-shortest",
+                &format!("-metadata:s:a:{out_idx}"),
+                &format!("handler_name={label}"),
+                &format!("-metadata:s:a:{out_idx}"),
+                &format!("title={label}"),
             ]);
-            3
         }
-        (AudioMode::SystemAndMicMixed, Some(si), Some(mi)) => {
-            let fc = format!(
-                "[{si}:a][{mi}:a]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[aout]"
-            );
-            cmd.args([
-                "-filter_complex",
-                &fc,
-                "-map",
-                "0:v:0",
-                "-map",
-                "[aout]",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-metadata:s:a:0",
-                "handler_name=Mixed Audio",
-                "-shortest",
-            ]);
-            1
+        cmd.arg("-shortest");
+        (sources.len() + 1) as u32
+    } else {
+        let mut mix_inputs = String::new();
+        for (idx, _) in &sources {
+            mix_inputs.push_str(&format!("[{idx}:a]"));
         }
-        (_, Some(si), None) => {
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-map",
-                &format!("{si}:a:0"),
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-metadata:s:a:0",
-                "handler_name=Game Audio",
-                "-shortest",
-            ]);
-            1
-        }
-        (_, None, Some(mi)) => {
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-map",
-                &format!("{mi}:a:0"),
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-metadata:s:a:0",
-                "handler_name=Microphone",
-                "-shortest",
-            ]);
-            1
-        }
-        _ => {
-            cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
-            0
-        }
+        let fc = format!(
+            "{mix_inputs}amix=inputs={}:duration=first:normalize=0:dropout_transition=0[aout]",
+            sources.len()
+        );
+        cmd.args([
+            "-filter_complex",
+            &fc,
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-metadata:s:a:0",
+            "handler_name=Mixed Audio",
+            "-metadata:s:a:0",
+            "title=Mixed Audio",
+            "-shortest",
+        ]);
+        1
     };
 
     cmd.args(["-movflags", "+faststart"]).arg(&temp_mux);

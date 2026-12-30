@@ -56,9 +56,9 @@ const SPEECH_MODEL_OPTIONS: {
   recommended?: boolean;
 }[] = [
   {
-    id: "moonshine-base-en",
-    label: "Moonshine Base (274 MB · Recommended)",
-    size: "274 MB",
+    id: "whisper-base-en",
+    label: "Whisper Base EN (57 MB · Recommended)",
+    size: "57 MB",
     recommended: true,
   },
   {
@@ -66,6 +66,11 @@ const SPEECH_MODEL_OPTIONS: {
     label: "Whisper Small Q5 (181 MB · Recommended)",
     size: "181 MB",
     recommended: true,
+  },
+  {
+    id: "moonshine-base-en",
+    label: "Moonshine Base (274 MB)",
+    size: "274 MB",
   },
   {
     id: "moonshine-tiny-en",
@@ -76,11 +81,6 @@ const SPEECH_MODEL_OPTIONS: {
     id: "whisper-small-en",
     label: "Whisper Small EN (181 MB)",
     size: "181 MB",
-  },
-  {
-    id: "whisper-base-en",
-    label: "Whisper Base EN (57 MB · Lightweight)",
-    size: "57 MB",
   },
   {
     id: "whisper-base",

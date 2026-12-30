@@ -1,15 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  AppWindow,
   ArrowLeft,
   Bookmark,
   Check,
+  ChevronUp,
   Copy,
   Download,
   FileDown,
   Film,
   FolderOpen,
+  Gamepad2,
+  Headphones,
+  Layers,
   Maximize,
+  Mic,
   MicOff,
   PanelRight,
   Pause,
@@ -29,7 +35,9 @@ import {
 import { api, formatBytes, formatDate, formatTimePrecise } from "../api";
 import type {
   AppSettings,
+  AudioLayerEdit,
   AudioMuteSegment,
+  AudioTrackInfo,
   ClipEntry,
   SaveBehavior,
   TrimMode,
@@ -40,6 +48,7 @@ import { formatTriggerLabel } from "./ClipCard";
 interface ClipPlayerViewProps {
   clip: ClipEntry;
   gameIconPath: string | null;
+  gameIcons?: Record<string, string>;
   settings: AppSettings;
   favorite: boolean;
   onToggleFavorite: () => void;
@@ -56,6 +65,18 @@ interface ClipPlayerViewProps {
 interface MutedSegmentItem extends AudioMuteSegment {
   id: string;
 }
+
+interface LayerEditState {
+  muted: boolean;
+  volume: number; // 0.0 .. 2.0
+  mutedSegments: MutedSegmentItem[];
+}
+
+const DEFAULT_LAYER_EDIT: LayerEditState = {
+  muted: false,
+  volume: 1.0,
+  mutedSegments: [],
+};
 
 type DragAction =
   | { kind: "trim-start" }
@@ -91,9 +112,56 @@ function mergeAudioSegments(items: MutedSegmentItem[]): AudioMuteSegment[] {
   return merged;
 }
 
+function isLayerModified(st: LayerEditState | undefined): boolean {
+  if (!st) return false;
+  return st.muted || Math.abs(st.volume - 1.0) > 0.01 || st.mutedSegments.length > 0;
+}
+
+function storageKeyForClip(clip: ClipEntry): string {
+  return `peakframe:audioEdits:${clip.id}:${clip.fileSizeBytes}`;
+}
+
+function loadPersistedLayerEdits(clip: ClipEntry): Record<number, LayerEditState> {
+  try {
+    const raw = localStorage.getItem(storageKeyForClip(clip));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<number, LayerEditState> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const idx = Number(k);
+      if (!Number.isInteger(idx) || idx < 0 || !v || typeof v !== "object") continue;
+      const item = v as Partial<LayerEditState>;
+      out[idx] = {
+        muted: Boolean(item.muted),
+        volume: typeof item.volume === "number" ? Math.max(0, Math.min(2, item.volume)) : 1.0,
+        mutedSegments: Array.isArray(item.mutedSegments)
+          ? item.mutedSegments
+              .filter(
+                (s) =>
+                  s &&
+                  typeof s.startSecs === "number" &&
+                  typeof s.endSecs === "number" &&
+                  s.endSecs > s.startSecs
+              )
+              .map((s, i) => ({
+                id: typeof s.id === "string" ? s.id : `restored-${idx}-${i}`,
+                startSecs: s.startSecs,
+                endSecs: s.endSecs,
+              }))
+          : [],
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export function ClipPlayerView({
   clip,
   gameIconPath,
+  gameIcons = {},
   settings,
   favorite,
   onToggleFavorite,
@@ -108,8 +176,10 @@ export function ClipPlayerView({
 }: ClipPlayerViewProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const soloAudioRef = useRef<HTMLAudioElement | null>(null);
   const videoTrackRef = useRef<HTMLDivElement | null>(null);
   const audioTrackRef = useRef<HTMLDivElement | null>(null);
+  const layerMenuRef = useRef<HTMLDivElement | null>(null);
 
   const initialDur = Math.max(0.5, clip.durationMs / 1000);
   const [duration, setDuration] = useState(initialDur);
@@ -122,11 +192,21 @@ export function ClipPlayerView({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(clip.title);
 
-  // Trim & Audio Track state
+  // Trim & Multi-Layer Audio Track state
   const [startSecs, setStartSecs] = useState(0);
   const [endSecs, setEndSecs] = useState(initialDur);
-  const [mutedSegments, setMutedSegments] = useState<MutedSegmentItem[]>([]);
-  const [muteAllAudio, setMuteAllAudio] = useState(false);
+  const [audioTracks, setAudioTracks] = useState<AudioTrackInfo[]>([
+    { index: 0, label: clip.audioTracks >= 3 ? "Mixed Audio" : "Audio", kind: clip.audioTracks >= 3 ? "mixed" : "game" },
+  ]);
+  const [activeTrackIndex, setActiveTrackIndex] = useState<number>(0);
+  const [layerMenuOpen, setLayerMenuOpen] = useState(false);
+  const [layerEdits, setLayerEdits] = useState<Record<number, LayerEditState>>(() =>
+    loadPersistedLayerEdits(clip)
+  );
+  const [soloActiveLayer, setSoloActiveLayer] = useState(false);
+  const [soloAudioSrc, setSoloAudioSrc] = useState<string | null>(null);
+  const [soloLoading, setSoloLoading] = useState(false);
+
   const [loopRange, setLoopRange] = useState(true);
   const [mode, setMode] = useState<TrimMode>(settings.trim.defaultMode);
   const [saveBehavior, setSaveBehavior] = useState<SaveBehavior>(settings.trim.saveBehavior);
@@ -140,16 +220,15 @@ export function ClipPlayerView({
   const [exporting, setExporting] = useState(false);
   const [drag, setDrag] = useState<DragAction | null>(null);
   const [mediaRev, setMediaRev] = useState(0);
-  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [waveformCache, setWaveformCache] = useState<Record<number, number[]>>({});
   const [waveformLoading, setWaveformLoading] = useState(true);
 
+  // Reset per-clip state & restore persisted per-layer edits
   useEffect(() => {
     const d = Math.max(0.5, clip.durationMs / 1000);
     setDuration(d);
     setStartSecs(0);
     setEndSecs(d);
-    setMutedSegments([]);
-    setMuteAllAudio(false);
     setCurrentTime(0);
     setPlaying(false);
     setTitleDraft(clip.title);
@@ -158,18 +237,70 @@ export function ClipPlayerView({
     setVerticalCrop(false);
     setCaptionText("");
     setTargetSizeMb(null);
-    setWaveformPeaks([]);
+    setActiveTrackIndex(0);
+    setLayerMenuOpen(false);
+    setSoloActiveLayer(false);
+    setSoloAudioSrc(null);
+    setLayerEdits(loadPersistedLayerEdits(clip));
+    setWaveformCache({});
     setWaveformLoading(true);
   }, [clip.id, clip.title, clip.durationMs, clip.fileSizeBytes]);
 
+  // Persist per-layer audio edits whenever modified
   useEffect(() => {
+    try {
+      const cleaned: Record<number, LayerEditState> = {};
+      for (const [k, st] of Object.entries(layerEdits)) {
+        if (isLayerModified(st)) {
+          cleaned[Number(k)] = st;
+        }
+      }
+      if (Object.keys(cleaned).length === 0) {
+        localStorage.removeItem(storageKeyForClip(clip));
+      } else {
+        localStorage.setItem(storageKeyForClip(clip), JSON.stringify(cleaned));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [layerEdits, clip]);
+
+  // Probe audio tracks for this clip
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getClipAudioTracks(clip.id)
+      .then((tracks) => {
+        if (cancelled) return;
+        if (tracks.length > 0) {
+          setAudioTracks(tracks);
+        } else {
+          setAudioTracks([{ index: 0, label: "Audio", kind: "game" }]);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAudioTracks([{ index: 0, label: "Audio", kind: "game" }]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clip.id, clip.fileSizeBytes, mediaRev]);
+
+  // Fetch waveform for whichever audio layer is currently selected (cached per track!)
+  useEffect(() => {
+    if (waveformCache[activeTrackIndex]) {
+      setWaveformLoading(false);
+      return;
+    }
     let cancelled = false;
     setWaveformLoading(true);
     api
-      .getClipWaveform(clip.id)
+      .getClipWaveform(clip.id, activeTrackIndex)
       .then((res) => {
         if (!cancelled) {
-          setWaveformPeaks(res.peaks);
+          setWaveformCache((prev) => ({ ...prev, [activeTrackIndex]: res.peaks }));
           setWaveformLoading(false);
         }
       })
@@ -179,21 +310,112 @@ export function ClipPlayerView({
     return () => {
       cancelled = true;
     };
-  }, [clip.id]);
+  }, [clip.id, activeTrackIndex, waveformCache]);
 
-  // Live preview of muted audio segments during playback
-  const isTimeInMutedAudio = (t: number) =>
-    muteAllAudio || mutedSegments.some((s) => t >= s.startSecs && t <= s.endSecs);
+  // Extract individual audio track preview when Solo is toggled on
+  useEffect(() => {
+    if (!soloActiveLayer || activeTrackIndex === 0) {
+      setSoloAudioSrc(null);
+      setSoloLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSoloLoading(true);
+    api
+      .extractAudioTrackPreview(clip.id, activeTrackIndex)
+      .then((path) => {
+        if (!cancelled) {
+          setSoloAudioSrc(`${convertFileSrc(path)}?v=${clip.fileSizeBytes}_${mediaRev}`);
+          setSoloLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSoloActiveLayer(false);
+          setSoloAudioSrc(null);
+          setSoloLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [soloActiveLayer, activeTrackIndex, clip.id, clip.fileSizeBytes, mediaRev]);
+
+  // Close layer picker popover on outside click
+  useEffect(() => {
+    if (!layerMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (layerMenuRef.current && !layerMenuRef.current.contains(e.target as Node)) {
+        setLayerMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocDown);
+    return () => window.removeEventListener("mousedown", onDocDown);
+  }, [layerMenuOpen]);
+
+  const activeTrack =
+    audioTracks.find((t) => t.index === activeTrackIndex) ?? audioTracks[0] ?? {
+      index: 0,
+      label: "Audio",
+      kind: "game",
+    };
+
+  const activeEdit: LayerEditState = layerEdits[activeTrackIndex] ?? DEFAULT_LAYER_EDIT;
+  const activeWaveform = waveformCache[activeTrackIndex] ?? [];
+
+  const updateActiveLayer = (updater: (prev: LayerEditState) => LayerEditState) => {
+    setLayerEdits((prev) => {
+      const current = prev[activeTrackIndex] ?? DEFAULT_LAYER_EDIT;
+      return {
+        ...prev,
+        [activeTrackIndex]: updater(current),
+      };
+    });
+  };
+
+  const modifiedLayerCount = useMemo(
+    () => Object.values(layerEdits).filter(isLayerModified).length,
+    [layerEdits]
+  );
+
+  const isUsingSoloPreview = Boolean(soloActiveLayer && activeTrackIndex > 0 && soloAudioSrc);
+
+  // Compute live audio muting & gain preview
+  const isTimeSilencedOnTrack = (trackIdx: number, t: number) => {
+    const st = layerEdits[trackIdx];
+    if (!st) return false;
+    return st.muted || st.mutedSegments.some((s) => t >= s.startSecs && t <= s.endSecs);
+  };
+
+  const syncAudioPlayback = (t: number) => {
+    const v = videoRef.current;
+    const sa = soloAudioRef.current;
+    if (!v) return;
+
+    if (isUsingSoloPreview && sa) {
+      v.muted = true;
+      const silenced = muted || isTimeSilencedOnTrack(activeTrackIndex, t);
+      sa.muted = silenced;
+      sa.volume = Math.min(1, Math.max(0, volume * activeEdit.volume));
+      if (Math.abs(sa.currentTime - t) > 0.18) {
+        sa.currentTime = t;
+      }
+    } else {
+      if (sa && !sa.paused) sa.pause();
+      const globalMuted = isTimeSilencedOnTrack(0, t);
+      const track0Vol = layerEdits[0]?.volume ?? 1.0;
+      v.muted = muted || globalMuted;
+      v.volume = Math.min(1, Math.max(0, volume * track0Vol));
+    }
+  };
 
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.muted = muted || isTimeInMutedAudio(currentTime);
+    syncAudioPlayback(currentTime);
   });
 
   const videoSrc = `${convertFileSrc(clip.filePath)}?v=${clip.fileSizeBytes}_${clip.durationMs}_${mediaRev}`;
 
-  // Global mouse move/up for both video trim handles and audio segment dragging
+  // Global mouse move/up for video trim handles and audio segment dragging
   useEffect(() => {
     if (!drag) return;
 
@@ -223,22 +445,24 @@ export function ClipPlayerView({
         );
       } else if (drag.kind === "audio-start") {
         const t = getTimeFromTrack(e.clientX, audioTrackRef.current);
-        setMutedSegments((prev) =>
-          prev.map((s) =>
+        updateActiveLayer((cur) => ({
+          ...cur,
+          mutedSegments: cur.mutedSegments.map((s) =>
             s.id === drag.id
               ? { ...s, startSecs: Math.max(0, Math.min(t, s.endSecs - 0.15)) }
               : s
-          )
-        );
+          ),
+        }));
       } else if (drag.kind === "audio-end") {
         const t = getTimeFromTrack(e.clientX, audioTrackRef.current);
-        setMutedSegments((prev) =>
-          prev.map((s) =>
+        updateActiveLayer((cur) => ({
+          ...cur,
+          mutedSegments: cur.mutedSegments.map((s) =>
             s.id === drag.id
               ? { ...s, endSecs: Math.min(duration, Math.max(t, s.startSecs + 0.15)) }
               : s
-          )
-        );
+          ),
+        }));
       }
     };
 
@@ -247,10 +471,13 @@ export function ClipPlayerView({
         if (drag.moved && Math.abs(drag.currentSecs - drag.anchorSecs) >= 0.15) {
           const s = Math.min(drag.anchorSecs, drag.currentSecs);
           const e = Math.max(drag.anchorSecs, drag.currentSecs);
-          setMutedSegments((prev) => [
-            ...prev,
-            { id: `${Date.now()}-${Math.random()}`, startSecs: s, endSecs: e },
-          ]);
+          updateActiveLayer((cur) => ({
+            ...cur,
+            mutedSegments: [
+              ...cur.mutedSegments,
+              { id: `${Date.now()}-${Math.random()}`, startSecs: s, endSecs: e },
+            ],
+          }));
         } else if (videoRef.current) {
           videoRef.current.currentTime = drag.anchorSecs;
         }
@@ -264,10 +491,9 @@ export function ClipPlayerView({
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [drag, duration, startSecs, endSecs]);
+  }, [drag, duration, startSecs, endSecs, activeTrackIndex]);
 
   const isTrimmed = startSecs > 0.05 || endSecs < duration - 0.05;
-  const hasAudioEdits = muteAllAudio || mutedSegments.length > 0;
 
   const togglePlay = () => {
     const v = videoRef.current;
@@ -277,29 +503,23 @@ export function ClipPlayerView({
         v.currentTime = startSecs;
       }
       v.play().catch(() => {});
+      if (isUsingSoloPreview && soloAudioRef.current) {
+        soloAudioRef.current.currentTime = v.currentTime;
+        soloAudioRef.current.play().catch(() => {});
+      }
     } else {
       v.pause();
+      if (soloAudioRef.current) soloAudioRef.current.pause();
     }
   };
 
   const toggleMute = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    const next = !muted;
-    setMuted(next);
-    v.muted = next || isTimeInMutedAudio(currentTime);
+    setMuted((m) => !m);
   };
 
   const handleVolumeChange = (val: number) => {
-    const v = videoRef.current;
     setVolume(val);
-    if (v) {
-      v.volume = val;
-      if (val > 0 && muted) {
-        setMuted(false);
-        v.muted = isTimeInMutedAudio(currentTime);
-      }
-    }
+    if (val > 0 && muted) setMuted(false);
   };
 
   const toggleFullscreen = () => {
@@ -313,7 +533,6 @@ export function ClipPlayerView({
   };
 
   const addQuickAudioCut = () => {
-    // Drops a 2.5s muted audio segment at the playhead (or last 2.5s if near the end)
     const segLen = Math.min(2.5, Math.max(0.5, (endSecs - startSecs) * 0.25));
     let s = currentTime;
     let e = currentTime + segLen;
@@ -321,18 +540,22 @@ export function ClipPlayerView({
       e = endSecs;
       s = Math.max(startSecs, e - segLen);
     }
-    setMuteAllAudio(false);
-    setMutedSegments((prev) => [
-      ...prev,
-      { id: `${Date.now()}-${Math.random()}`, startSecs: s, endSecs: e },
-    ]);
+    updateActiveLayer((cur) => ({
+      ...cur,
+      muted: false,
+      mutedSegments: [
+        ...cur.mutedSegments,
+        { id: `${Date.now()}-${Math.random()}`, startSecs: s, endSecs: e },
+      ],
+    }));
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       if (e.key === "Escape") {
-        onBack();
+        if (layerMenuOpen) setLayerMenuOpen(false);
+        else onBack();
       } else if (e.key === " ") {
         e.preventDefault();
         togglePlay();
@@ -372,18 +595,22 @@ export function ClipPlayerView({
     if (!videoRef.current) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    videoRef.current.currentTime = ratio * duration;
+    const t = ratio * duration;
+    videoRef.current.currentTime = t;
+    if (soloAudioRef.current) soloAudioRef.current.currentTime = t;
   };
 
   const handleVideoTrackClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (drag || !videoTrackRef.current || !videoRef.current) return;
     const rect = videoTrackRef.current.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    videoRef.current.currentTime = ratio * duration;
+    const t = ratio * duration;
+    videoRef.current.currentTime = t;
+    if (soloAudioRef.current) soloAudioRef.current.currentTime = t;
   };
 
   const handleAudioTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || !audioTrackRef.current || muteAllAudio) return;
+    if (e.button !== 0 || !audioTrackRef.current || activeEdit.muted) return;
     const rect = audioTrackRef.current.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     const t = ratio * duration;
@@ -392,7 +619,9 @@ export function ClipPlayerView({
 
   const jumpToBookmark = (secs: number) => {
     if (videoRef.current) {
-      videoRef.current.currentTime = Math.min(duration, Math.max(0, secs));
+      const t = Math.min(duration, Math.max(0, secs));
+      videoRef.current.currentTime = t;
+      if (soloAudioRef.current) soloAudioRef.current.currentTime = t;
     }
   };
 
@@ -403,8 +632,22 @@ export function ClipPlayerView({
         videoRef.current.pause();
         videoRef.current.removeAttribute("src");
         videoRef.current.load();
+        if (soloAudioRef.current) soloAudioRef.current.pause();
         await new Promise((r) => window.setTimeout(r, 150));
       }
+
+      const payloadLayerEdits: AudioLayerEdit[] = Object.entries(layerEdits)
+        .filter(([, st]) => isLayerModified(st))
+        .map(([idxStr, st]) => ({
+          trackIndex: Number(idxStr),
+          muted: st.muted,
+          volume: st.volume,
+          mutedSegments: mergeAudioSegments(st.mutedSegments),
+        }));
+
+      const singleTrackAllMuted =
+        audioTracks.length <= 1 && Boolean(layerEdits[0]?.muted);
+
       await onTrim({
         clipId: clip.id,
         startSecs,
@@ -417,9 +660,15 @@ export function ClipPlayerView({
         captionText: captionText.trim() || null,
         captionPosition: captionText.trim() ? captionPosition : null,
         targetSizeMb,
-        mutedAudioSegments: muteAllAudio ? [] : mergeAudioSegments(mutedSegments),
-        muteAllAudio,
+        mutedAudioSegments: [],
+        muteAllAudio: singleTrackAllMuted,
+        audioLayerEdits: singleTrackAllMuted ? [] : payloadLayerEdits,
       });
+
+      if (saveBehavior === "overwrite") {
+        localStorage.removeItem(storageKeyForClip(clip));
+        setLayerEdits({});
+      }
       setMediaRev((r) => r + 1);
     } finally {
       setSaving(false);
@@ -449,6 +698,37 @@ export function ClipPlayerView({
     onBack();
   };
 
+  const findIconForTrack = (track: AudioTrackInfo): string | null => {
+    if (track.kind === "mic" || track.kind === "mixed") return null;
+    if (gameIcons[track.label]) return gameIcons[track.label];
+    const low = track.label.toLowerCase();
+    for (const [name, p] of Object.entries(gameIcons)) {
+      if (name.toLowerCase() === low || low.includes(name.toLowerCase())) {
+        return p;
+      }
+    }
+    if (track.kind === "game" && gameIconPath) return gameIconPath;
+    return null;
+  };
+
+  const renderTrackIcon = (track: AudioTrackInfo, size = 13) => {
+    const iconPath = findIconForTrack(track);
+    if (iconPath) {
+      return (
+        <img
+          src={convertFileSrc(iconPath)}
+          alt=""
+          className="track-app-icon"
+          style={{ width: size + 2, height: size + 2 }}
+        />
+      );
+    }
+    if (track.kind === "mic") return <Mic size={size} />;
+    if (track.kind === "mixed") return <Layers size={size} />;
+    if (track.kind === "game") return <Gamepad2 size={size} />;
+    return <AppWindow size={size} />;
+  };
+
   const selectedDuration = Math.max(0, endSecs - startSecs);
   const estimatedSize = targetSizeMb
     ? targetSizeMb * 1024 * 1024
@@ -471,12 +751,22 @@ export function ClipPlayerView({
       : null;
 
   const isTimeMutedForWaveform = (sec: number) =>
-    muteAllAudio ||
-    mutedSegments.some((s) => sec >= s.startSecs && sec <= s.endSecs) ||
+    activeEdit.muted ||
+    activeEdit.mutedSegments.some((s) => sec >= s.startSecs && sec <= s.endSecs) ||
     (previewDragSeg ? sec >= previewDragSeg.startSecs && sec <= previewDragSeg.endSecs : false);
 
   return (
     <>
+      {/* Hidden synced Solo audio element */}
+      {soloAudioSrc && (
+        <audio
+          ref={soloAudioRef}
+          src={soloAudioSrc}
+          preload="auto"
+          style={{ display: "none" }}
+        />
+      )}
+
       {/* Clean Header */}
       <div className="page-header">
         <div className="page-title-wrap" style={{ gap: 10 }}>
@@ -585,15 +875,28 @@ export function ClipPlayerView({
                     setEndSecs(d);
                   }
                 }}
-                onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
-                onEnded={() => setPlaying(false)}
+                onPlay={() => {
+                  setPlaying(true);
+                  if (isUsingSoloPreview && soloAudioRef.current && videoRef.current) {
+                    soloAudioRef.current.currentTime = videoRef.current.currentTime;
+                    soloAudioRef.current.play().catch(() => {});
+                  }
+                }}
+                onPause={() => {
+                  setPlaying(false);
+                  if (soloAudioRef.current) soloAudioRef.current.pause();
+                }}
+                onEnded={() => {
+                  setPlaying(false);
+                  if (soloAudioRef.current) soloAudioRef.current.pause();
+                }}
                 onTimeUpdate={(e) => {
                   const t = e.currentTarget.currentTime;
                   setCurrentTime(t);
-                  e.currentTarget.muted = muted || isTimeInMutedAudio(t);
+                  syncAudioPlayback(t);
                   if (loopRange && playing && t >= endSecs) {
                     e.currentTarget.currentTime = startSecs;
+                    if (soloAudioRef.current) soloAudioRef.current.currentTime = startSecs;
                   }
                 }}
               />
@@ -699,7 +1002,7 @@ export function ClipPlayerView({
               </button>
             </div>
 
-            {/* Dual-Track Timeline: V1 Video + A1 Audio */}
+            {/* Dual-Track Timeline: V1 Video + Multi-Layer A1 Audio */}
             <div className="timeline-card">
               <div className="timeline-header">
                 <div className="timeline-readout">
@@ -710,15 +1013,12 @@ export function ClipPlayerView({
                   <span>
                     Out <strong>{formatTimePrecise(endSecs)}</strong>
                   </span>
-                  <span className="pill pill-accent">
-                    {formatTimePrecise(selectedDuration)}s
-                  </span>
-                  {mutedSegments.length > 0 && !muteAllAudio && (
+                  <span className="pill pill-accent">{formatTimePrecise(selectedDuration)}s</span>
+                  {modifiedLayerCount > 0 && (
                     <span className="pill pill-danger">
-                      {mutedSegments.length} muted
+                      {modifiedLayerCount} {modifiedLayerCount === 1 ? "layer edited" : "layers edited"}
                     </span>
                   )}
-                  {muteAllAudio && <span className="pill pill-danger">Audio off</span>}
                 </div>
 
                 <div className="toolbar">
@@ -734,27 +1034,58 @@ export function ClipPlayerView({
                     </button>
                   ))}
 
+                  {/* Active layer volume + solo + mute segment */}
+                  <div className="layer-vol-wrap" title={`${activeTrack.label} volume`}>
+                    <span className="layer-vol-label">{activeTrack.label}</span>
+                    <input
+                      className="range-input layer-vol-slider"
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      disabled={activeEdit.muted}
+                      value={activeEdit.muted ? 0 : activeEdit.volume}
+                      onChange={(e) => {
+                        const nextVol = Number(e.target.value);
+                        updateActiveLayer((cur) => ({ ...cur, volume: nextVol }));
+                      }}
+                      aria-label={`${activeTrack.label} volume`}
+                    />
+                    <span className="layer-vol-pct tnum">
+                      {activeEdit.muted ? "0%" : `${Math.round(activeEdit.volume * 100)}%`}
+                    </span>
+                  </div>
+
+                  {activeTrackIndex > 0 && (
+                    <button
+                      className={`btn btn-sm btn-icon ${soloActiveLayer ? "btn-active" : "btn-ghost"}`}
+                      style={{ width: 26, height: 26 }}
+                      disabled={soloLoading}
+                      onClick={() => setSoloActiveLayer((v) => !v)}
+                      title={`Solo ${activeTrack.label}`}
+                    >
+                      <Headphones size={12} />
+                    </button>
+                  )}
+
                   <button
                     className="btn btn-sm btn-ghost"
                     style={{ height: 26, fontSize: 11.5 }}
                     onClick={addQuickAudioCut}
-                    title="Add muted audio segment (or drag directly on A1 track)"
+                    title={`Mute a segment of ${activeTrack.label} (or drag on the waveform)`}
                   >
                     <VolumeX size={12} />
                     Mute Segment
                   </button>
 
-                  {hasAudioEdits && (
+                  {isLayerModified(activeEdit) && (
                     <button
                       className="btn btn-sm btn-ghost"
                       style={{ height: 26, fontSize: 11.5 }}
-                      onClick={() => {
-                        setMutedSegments([]);
-                        setMuteAllAudio(false);
-                      }}
-                      title="Clear muted audio segments"
+                      onClick={() => updateActiveLayer(() => DEFAULT_LAYER_EDIT)}
+                      title={`Reset edits on ${activeTrack.label}`}
                     >
-                      Clear Audio Cuts
+                      Reset Layer
                     </button>
                   )}
 
@@ -798,7 +1129,7 @@ export function ClipPlayerView({
               <div className="timeline-tracks">
                 {/* Track 1: Video (V1) */}
                 <div className="track-row">
-                  <div className="track-gutter" title="Video track">
+                  <div className="track-gutter track-gutter-wide" title="Video track">
                     <Film size={12} />
                     <span>V1</span>
                   </div>
@@ -863,23 +1194,99 @@ export function ClipPlayerView({
                   </div>
                 </div>
 
-                {/* Track 2: Audio (A1) — Drag to mute/cut audio segments */}
+                {/* Track 2: Multi-Layer Audio (Layer Icon Selector + Mute + Waveform) */}
                 <div className="track-row">
-                  <button
-                    type="button"
-                    className={`track-gutter track-gutter-btn ${muteAllAudio ? "muted" : ""}`}
-                    onClick={() => setMuteAllAudio((v) => !v)}
-                    title={muteAllAudio ? "Unmute audio track" : "Mute entire audio track"}
-                  >
-                    {muteAllAudio ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                    <span>A1</span>
-                  </button>
+                  <div className="track-audio-controls" ref={layerMenuRef}>
+                    {/* Layer Selector Icon Button (left of Mute) */}
+                    <button
+                      type="button"
+                      className={`track-layer-btn ${layerMenuOpen ? "open" : ""} ${
+                        modifiedLayerCount > 0 ? "has-edits" : ""
+                      }`}
+                      onClick={() => setLayerMenuOpen((v) => !v)}
+                      title={`Audio layer: ${activeTrack.label} (click to switch)`}
+                      aria-label={`Select audio layer (${activeTrack.label})`}
+                    >
+                      {renderTrackIcon(activeTrack, 13)}
+                      {audioTracks.length > 1 && <ChevronUp size={10} className="track-layer-caret" />}
+                    </button>
+
+                    {/* Mute Active Layer Button */}
+                    <button
+                      type="button"
+                      className={`track-mute-btn ${activeEdit.muted ? "muted" : ""}`}
+                      onClick={() => updateActiveLayer((cur) => ({ ...cur, muted: !cur.muted }))}
+                      title={
+                        activeEdit.muted
+                          ? `Unmute ${activeTrack.label}`
+                          : `Mute ${activeTrack.label}`
+                      }
+                      aria-label={
+                        activeEdit.muted
+                          ? `Unmute ${activeTrack.label}`
+                          : `Mute ${activeTrack.label}`
+                      }
+                    >
+                      {activeEdit.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                    </button>
+
+                    {/* Audio Layer Switcher Popover */}
+                    {layerMenuOpen && (
+                      <div className="audio-layer-popover" role="menu">
+                        <div className="audio-layer-popover-head">Audio Layers</div>
+                        {audioTracks.map((tr) => {
+                          const st = layerEdits[tr.index];
+                          const isCurrent = tr.index === activeTrackIndex;
+                          const edited = isLayerModified(st);
+                          return (
+                            <button
+                              key={tr.index}
+                              type="button"
+                              role="menuitem"
+                              className={`audio-layer-option ${isCurrent ? "active" : ""}`}
+                              onClick={() => {
+                                setActiveTrackIndex(tr.index);
+                                if (tr.index === 0) setSoloActiveLayer(false);
+                                setLayerMenuOpen(false);
+                              }}
+                            >
+                              <span className="audio-layer-option-icon">
+                                {renderTrackIcon(tr, 13)}
+                              </span>
+                              <span className="audio-layer-option-name">{tr.label}</span>
+                              <span className="audio-layer-option-badges">
+                                {st?.muted ? (
+                                  <span className="pill pill-danger">Muted</span>
+                                ) : (
+                                  <>
+                                    {st && Math.abs(st.volume - 1.0) > 0.01 && (
+                                      <span className="pill tnum">
+                                        {Math.round(st.volume * 100)}%
+                                      </span>
+                                    )}
+                                    {st && st.mutedSegments.length > 0 && (
+                                      <span className="pill pill-danger tnum">
+                                        {st.mutedSegments.length} cut
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                                {!edited && isCurrent && <Check size={12} color="#a78bfa" />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
 
                   <div
-                    className={`timeline-track timeline-track-audio ${muteAllAudio ? "audio-muted-all" : ""}`}
+                    className={`timeline-track timeline-track-audio ${
+                      activeEdit.muted ? "audio-muted-all" : ""
+                    }`}
                     ref={audioTrackRef}
                     onMouseDown={handleAudioTrackMouseDown}
-                    title="Drag across audio track to delete/mute a segment"
+                    title={`Drag across ${activeTrack.label} waveform to mute a segment`}
                   >
                     {/* Waveform Bars */}
                     <div className="waveform-bars" aria-hidden>
@@ -891,23 +1298,23 @@ export function ClipPlayerView({
                               style={{ height: `${h}%` }}
                             />
                           ))
-                        : waveformPeaks.map((pk, idx) => {
-                            const frac = idx / Math.max(1, waveformPeaks.length);
+                        : activeWaveform.map((pk, idx) => {
+                            const frac = idx / Math.max(1, activeWaveform.length);
                             const pct = frac * 100;
                             const sec = frac * duration;
                             const inTrim = pct >= startPct && pct <= endPct;
                             const silenced = isTimeMutedForWaveform(sec);
+                            const scaledH = Math.min(
+                              100,
+                              Math.max(10, Math.round(pk * 100 * activeEdit.volume))
+                            );
                             return (
                               <span
                                 key={idx}
                                 className={`waveform-bar ${
                                   silenced ? "silenced" : inTrim ? "in-range" : ""
                                 }`}
-                                style={{
-                                  height: silenced
-                                    ? "10%"
-                                    : `${Math.max(10, Math.round(pk * 100))}%`,
-                                }}
+                                style={{ height: silenced ? "10%" : `${scaledH}%` }}
                               />
                             );
                           })}
@@ -927,9 +1334,9 @@ export function ClipPlayerView({
                       />
                     )}
 
-                    {/* Committed Muted Audio Segments */}
-                    {!muteAllAudio &&
-                      mutedSegments.map((seg) => {
+                    {/* Committed Muted Audio Segments for Active Layer */}
+                    {!activeEdit.muted &&
+                      activeEdit.mutedSegments.map((seg) => {
                         const l = duration > 0 ? (seg.startSecs / duration) * 100 : 0;
                         const w =
                           duration > 0 ? ((seg.endSecs - seg.startSecs) / duration) * 100 : 0;
@@ -954,7 +1361,10 @@ export function ClipPlayerView({
                               className="audio-seg-remove"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setMutedSegments((prev) => prev.filter((x) => x.id !== seg.id));
+                                updateActiveLayer((cur) => ({
+                                  ...cur,
+                                  mutedSegments: cur.mutedSegments.filter((x) => x.id !== seg.id),
+                                }));
                               }}
                               title="Remove audio cut"
                               aria-label="Remove audio cut"
@@ -984,7 +1394,10 @@ export function ClipPlayerView({
                     )}
 
                     {/* Playhead synced with V1 */}
-                    <div className="timeline-playhead timeline-playhead-sub" style={{ left: `${playPct}%` }} />
+                    <div
+                      className="timeline-playhead timeline-playhead-sub"
+                      style={{ left: `${playPct}%` }}
+                    />
                   </div>
                 </div>
               </div>
@@ -1175,7 +1588,7 @@ export function ClipPlayerView({
                 <div className="spec-cell">
                   <div className="spec-label">Audio</div>
                   <div className="spec-value">
-                    {clip.audioTracks > 1 ? `${clip.audioTracks} tracks` : "Stereo"}
+                    {audioTracks.length > 1 ? `${audioTracks.length} layers` : "Stereo"}
                   </div>
                 </div>
               </div>

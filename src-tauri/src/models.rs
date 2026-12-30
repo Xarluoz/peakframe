@@ -102,9 +102,13 @@ pub struct CaptureSettings {
     pub mic_muted: bool,
     pub target_app: Option<String>,
     #[serde(default)]
+    pub target_apps: Vec<String>,
+    #[serde(default)]
     pub hdr_to_sdr: bool,
     #[serde(default)]
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub start_in_tray: bool,
     #[serde(default)]
     pub gamepad_combo_enabled: bool,
     #[serde(default = "default_gamepad_combo")]
@@ -128,8 +132,10 @@ impl Default for CaptureSettings {
             mic_volume: 1.0,
             mic_muted: false,
             target_app: None,
+            target_apps: Vec::new(),
             hdr_to_sdr: false,
             start_with_windows: false,
+            start_in_tray: true,
             gamepad_combo_enabled: false,
             gamepad_combo: default_gamepad_combo(),
         }
@@ -211,7 +217,7 @@ fn default_voice_phrases() -> Vec<String> {
 }
 
 fn default_voice_model() -> String {
-    "moonshine-base-en".to_string()
+    "whisper-base-en".to_string()
 }
 
 fn default_voice_language() -> String {
@@ -391,11 +397,35 @@ pub struct ToastPayload {
     pub sound_volume: f32,
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackInfo {
+    pub index: u32,
+    pub label: String,
+    pub kind: String, // "mixed" | "game" | "app" | "mic"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioMuteSegment {
     pub start_secs: f64,
     pub end_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLayerEdit {
+    pub track_index: u32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default = "default_one_f32")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted_segments: Vec<AudioMuteSegment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,6 +450,8 @@ pub struct TrimRequest {
     pub muted_audio_segments: Vec<AudioMuteSegment>,
     #[serde(default)]
     pub mute_all_audio: bool,
+    #[serde(default)]
+    pub audio_layer_edits: Vec<AudioLayerEdit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

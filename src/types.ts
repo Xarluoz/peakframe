@@ -34,8 +34,10 @@ export interface CaptureSettings {
   micVolume: number;
   micMuted: boolean;
   targetApp: string | null;
+  targetApps: string[];
   hdrToSdr: boolean;
   startWithWindows: boolean;
+  startInTray: boolean;
   gamepadComboEnabled: boolean;
   gamepadCombo: string;
 }
@@ -193,9 +195,29 @@ export interface ToastPayload {
   soundVolume: number;
 }
 
+export interface AudioTrackInfo {
+  index: number;
+  label: string;
+  kind: "mixed" | "game" | "app" | "mic" | string;
+}
+
 export interface AudioMuteSegment {
   startSecs: number;
   endSecs: number;
+}
+
+export interface AudioLayerEdit {
+  trackIndex: number;
+  muted: boolean;
+  volume: number;
+  mutedSegments: AudioMuteSegment[];
+}
+
+export interface FfmpegDownloadProgress {
+  stage: "downloading" | "extracting" | "verifying" | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
 }
 
 export interface TrimRequest {
@@ -212,6 +234,7 @@ export interface TrimRequest {
   targetSizeMb?: number | null;
   mutedAudioSegments?: AudioMuteSegment[];
   muteAllAudio?: boolean;
+  audioLayerEdits?: AudioLayerEdit[];
 }
 
 export interface ClipWaveform {

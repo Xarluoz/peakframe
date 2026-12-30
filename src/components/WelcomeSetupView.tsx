@@ -72,10 +72,10 @@ const ONBOARDING_MODELS: {
   recommended?: boolean;
 }[] = [
   {
-    id: "moonshine-base-en",
-    name: "Moonshine Base",
-    tag: "Fast & Accurate · 274 MB",
-    size: "274 MB",
+    id: "whisper-base-en",
+    name: "Whisper Base EN",
+    tag: "Fast & Lightweight EN · 57 MB",
+    size: "57 MB",
     recommended: true,
   },
   {
@@ -139,6 +139,7 @@ export function WelcomeSetupView({
 
   // Step 1 — Startup (BOTH checked by default per spec)
   const [startWithWindows, setStartWithWindows] = useState(true);
+  const [startInTray, setStartInTray] = useState(true);
   const [autoStartBuffer, setAutoStartBuffer] = useState(true);
 
   // Step 2 — Core Hotkeys
@@ -164,8 +165,8 @@ export function WelcomeSetupView({
   );
   const [micDevice, setMicDevice] = useState<string>(settings.capture.micDevice ?? "");
 
-  // Step 4 — Voice Command Model (Moonshine Base EN selected by default)
-  const [selectedModel, setSelectedModel] = useState<string>("moonshine-base-en");
+  // Step 4 — Voice Command Model (Whisper Base EN selected by default)
+  const [selectedModel, setSelectedModel] = useState<string>("whisper-base-en");
 
   useEffect(() => {
     if (!recordingKey) return;
@@ -214,6 +215,7 @@ export function WelcomeSetupView({
         capture: {
           ...settings.capture,
           startWithWindows,
+          startInTray,
           autoStartBuffer,
           resolution,
           fps,
@@ -308,10 +310,32 @@ export function WelcomeSetupView({
                     <div className="onboard-check-text">
                       <span className="onboard-check-title">Launch on Windows startup</span>
                       <span className="onboard-check-sub">
-                        Start quietly in your system tray when you boot up
+                        Start PeakFrame automatically when you boot up
                       </span>
                     </div>
                   </button>
+
+                  {startWithWindows && (
+                    <div className="sub-setting-rail">
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={startInTray}
+                        className={`onboard-check-row ${startInTray ? "checked" : ""}`}
+                        onClick={() => setStartInTray((v) => !v)}
+                      >
+                        <span className={`onboard-checkbox ${startInTray ? "checked" : ""}`}>
+                          {startInTray && <Check size={12} strokeWidth={3} />}
+                        </span>
+                        <div className="onboard-check-text">
+                          <span className="onboard-check-title">Launch in system tray</span>
+                          <span className="onboard-check-sub">
+                            Start hidden in the tray on Windows boot
+                          </span>
+                        </div>
+                      </button>
+                    </div>
+                  )}
 
                   <button
                     type="button"

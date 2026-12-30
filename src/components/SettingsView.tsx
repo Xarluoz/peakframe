@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
   Bell,
+  Check,
   Cpu,
   Download,
   FolderOpen,
@@ -11,12 +13,14 @@ import {
   Save,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { formatBytes, previewFilename } from "../api";
 import type {
   AiModelInfo,
   AppSettings,
   AudioMode,
+  FfmpegDownloadProgress,
   ModelDownloadProgress,
   NotificationCorner,
   StorageInfo,
@@ -29,6 +33,9 @@ interface SettingsViewProps {
   storage: StorageInfo | null;
   aiModels: AiModelInfo[];
   modelDownloads: Record<string, ModelDownloadProgress>;
+  ffmpegInstalling: boolean;
+  ffmpegProgress: FfmpegDownloadProgress | null;
+  onInstallFfmpeg: () => Promise<void>;
   onSave: (next: AppSettings) => Promise<void>;
   onInspectStorage: (path: string) => void;
   onRefreshApps: () => void;
@@ -94,6 +101,9 @@ export function SettingsView({
   storage,
   aiModels,
   modelDownloads,
+  ffmpegInstalling,
+  ffmpegProgress,
+  onInstallFfmpeg,
   onSave,
   onInspectStorage,
   onRefreshApps,
@@ -186,7 +196,7 @@ export function SettingsView({
     { id: "system_and_mic_separate", title: "Separate Tracks", desc: "Mixed + Game + Mic" },
     { id: "system_and_mic_mixed", title: "Mixed", desc: "Single stereo track" },
     { id: "system_only", title: "Game Only", desc: "No microphone" },
-    { id: "per_app", title: "Per-App", desc: "Isolate one app" },
+    { id: "per_app", title: "Per-App", desc: "Separate tracks per app" },
   ];
 
   const CORNERS: { id: NotificationCorner; label: string }[] = [
@@ -312,6 +322,37 @@ export function SettingsView({
 
           {tab === "capture" && (
             <>
+              {capabilities && !capabilities.ffmpegFound && (
+                <div className="alert-box alert-box-action">
+                  <div className="alert-box-row">
+                    <span className="toolbar" style={{ gap: 8 }}>
+                      <AlertTriangle size={15} />
+                      <span>FFmpeg is not installed.</span>
+                    </span>
+                    <button
+                      className="btn btn-sm btn-primary"
+                      disabled={ffmpegInstalling}
+                      onClick={onInstallFfmpeg}
+                    >
+                      <Download size={13} />
+                      {ffmpegInstalling
+                        ? ffmpegProgress?.stage === "extracting"
+                          ? "Extracting..."
+                          : `Installing ${ffmpegProgress?.percent ?? 0}%`
+                        : "Install FFmpeg"}
+                    </button>
+                  </div>
+                  {ffmpegInstalling && ffmpegProgress && (
+                    <div className="download-progress-track">
+                      <div
+                        className="download-progress-fill"
+                        style={{ width: `${ffmpegProgress.percent}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="field">
                 <label>
                   <span>Clip Length</span>
@@ -420,7 +461,14 @@ export function SettingsView({
               <div className="field">
                 <label>
                   <span>Bitrate</span>
-                  <span className="tnum">{draft.capture.bitrateMbps} Mbps</span>
+                  <span className="tnum">
+                    {draft.capture.bitrateMbps} Mbps · ~
+                    {Math.max(
+                      1,
+                      Math.round((draft.capture.bitrateMbps * draft.capture.durationSeconds) / 8)
+                    )}{" "}
+                    MB / {draft.capture.durationSeconds}s
+                  </span>
                 </label>
                 <input
                   className="range-input"
@@ -431,6 +479,10 @@ export function SettingsView({
                   value={draft.capture.bitrateMbps}
                   onChange={(e) => update("capture", { bitrateMbps: Number(e.target.value) })}
                 />
+                <span className="field-hint">
+                  Higher = sharper video and larger files. Recommended: 16–24 Mbps for 1080p60,
+                  30–45 Mbps for 1440p60.
+                </span>
               </div>
 
               <Toggle
@@ -450,6 +502,22 @@ export function SettingsView({
                 checked={draft.capture.startWithWindows}
                 onChange={(v) => update("capture", { startWithWindows: v })}
               />
+
+              <div
+                className={`engine-collapse ${draft.capture.startWithWindows ? "open" : ""}`}
+                aria-hidden={!draft.capture.startWithWindows}
+              >
+                <div className="engine-collapse-inner" style={{ paddingTop: 0 }}>
+                  <div className="sub-setting-rail">
+                    <Toggle
+                      label="Launch in system tray"
+                      sub="Start minimized in the tray on Windows boot"
+                      checked={draft.capture.startInTray}
+                      onChange={(v) => update("capture", { startInTray: v })}
+                    />
+                  </div>
+                </div>
+              </div>
             </>
           )}
 
@@ -472,34 +540,112 @@ export function SettingsView({
                 </div>
               </div>
 
-              {draft.capture.audioMode === "per_app" && (
-                <div className="field">
-                  <label>Target App</label>
-                  <div className="toolbar">
-                    <select
-                      className="select"
-                      style={{ flex: 1 }}
-                      value={draft.capture.targetApp ?? "__foreground__"}
-                      onChange={(e) =>
-                        update("capture", {
-                          targetApp:
-                            e.target.value === "__foreground__" ? null : e.target.value,
-                        })
-                      }
-                    >
-                      <option value="__foreground__">Active Foreground Window</option>
-                      {(capabilities?.runningApps ?? []).map((app) => (
-                        <option key={`${app.pid}-${app.processName}`} value={app.processName}>
-                          {app.title} ({app.processName})
-                        </option>
-                      ))}
-                    </select>
-                    <button className="btn btn-sm btn-icon" onClick={onRefreshApps} title="Refresh">
-                      <RefreshCw size={13} />
-                    </button>
+              {draft.capture.audioMode === "per_app" && (() => {
+                const selectedApps = draft.capture.targetApps ?? [];
+                const isSelected = (proc: string) =>
+                  selectedApps.some((a) => a.toLowerCase() === proc.toLowerCase());
+                const toggleApp = (proc: string) => {
+                  const next = isSelected(proc)
+                    ? selectedApps.filter((a) => a.toLowerCase() !== proc.toLowerCase())
+                    : [...selectedApps, proc];
+                  update("capture", {
+                    targetApps: next,
+                    targetApp: next[0] ?? null,
+                  });
+                };
+
+                const running = capabilities?.runningApps ?? [];
+                const uniqueRunning = running.filter(
+                  (app, idx, arr) =>
+                    arr.findIndex(
+                      (x) => x.processName.toLowerCase() === app.processName.toLowerCase()
+                    ) === idx
+                );
+
+                return (
+                  <div className="field">
+                    <label>
+                      <span>Target Applications</span>
+                      <div className="toolbar" style={{ gap: 6 }}>
+                        <span className="pill">
+                          {selectedApps.length === 0
+                            ? "Active window"
+                            : `${selectedApps.length} selected`}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost btn-icon"
+                          onClick={onRefreshApps}
+                          title="Refresh running apps"
+                        >
+                          <RefreshCw size={12} />
+                        </button>
+                      </div>
+                    </label>
+
+                    {selectedApps.length > 0 && (
+                      <div className="phrase-list">
+                        {selectedApps.map((proc) => {
+                          const match = uniqueRunning.find(
+                            (r) => r.processName.toLowerCase() === proc.toLowerCase()
+                          );
+                          const display =
+                            proc === "__foreground__"
+                              ? "Active Window"
+                              : match?.title || proc.replace(/\.exe$/i, "");
+                          return (
+                            <span key={proc} className="phrase-chip">
+                              {display}
+                              <button
+                                type="button"
+                                className="phrase-chip-x"
+                                onClick={() => toggleApp(proc)}
+                                aria-label={`Remove ${display}`}
+                              >
+                                <X size={11} />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="multi-app-list">
+                      <button
+                        type="button"
+                        className={`multi-app-row ${isSelected("__foreground__") ? "checked" : ""}`}
+                        onClick={() => toggleApp("__foreground__")}
+                      >
+                        <span
+                          className={`onboard-checkbox ${isSelected("__foreground__") ? "checked" : ""}`}
+                        >
+                          {isSelected("__foreground__") && <Check size={11} strokeWidth={3} />}
+                        </span>
+                        <span className="multi-app-title">Active Foreground Window</span>
+                        <span className="multi-app-proc">Auto</span>
+                      </button>
+
+                      {uniqueRunning.map((app) => {
+                        const active = isSelected(app.processName);
+                        return (
+                          <button
+                            key={`${app.pid}-${app.processName}`}
+                            type="button"
+                            className={`multi-app-row ${active ? "checked" : ""}`}
+                            onClick={() => toggleApp(app.processName)}
+                          >
+                            <span className={`onboard-checkbox ${active ? "checked" : ""}`}>
+                              {active && <Check size={11} strokeWidth={3} />}
+                            </span>
+                            <span className="multi-app-title">{app.title}</span>
+                            <span className="multi-app-proc">{app.processName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               <div className="field-row">
                 <div className="field">

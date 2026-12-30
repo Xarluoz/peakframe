@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AiModelInfo,
   AppSettings,
+  AudioTrackInfo,
   AutoClipStatus,
   CaptureStatus,
   ClipEntry,
@@ -62,8 +63,10 @@ let previewSettings: AppSettings = {
     micVolume: 1.0,
     micMuted: false,
     targetApp: null,
+    targetApps: [],
     hdrToSdr: false,
     startWithWindows: true,
+    startInTray: true,
     gamepadComboEnabled: false,
     gamepadCombo: "LB+RB+Back",
   },
@@ -98,7 +101,7 @@ let previewSettings: AppSettings = {
     micLaughterConfidence: 0.55,
     voiceCommandEnabled: true,
     voiceCommandPhrases: ["PeakFrame, clip that"],
-    voiceCommandModel: "moonshine-base-en",
+    voiceCommandModel: "whisper-base-en",
     voiceCommandLanguage: "auto",
   },
   onboardingCompleted: false,
@@ -122,16 +125,16 @@ const PREVIEW_MODEL_META: Record<
     totalBytes: number;
   }
 > = {
-  "moonshine-base-en": {
-    name: "Moonshine Base",
+  "whisper-base-en": {
+    name: "Whisper Base EN (Q5)",
     kind: "speech",
     languageBadge: "English",
-    runtimeBadge: "Sherpa-ONNX",
+    runtimeBadge: "Whisper.cpp",
     recommended: true,
     description:
-      "Recommended — fast, high-accuracy speech recognition with variable-length encoder (~80ms CPU).",
-    expectedSizeLabel: "~274 MB",
-    totalBytes: 286_929_760,
+      "Recommended — compact, fast English-only Whisper with wake-phrase prompt conditioning.",
+    expectedSizeLabel: "~57 MB",
+    totalBytes: 59_721_011,
   },
   "whisper-small": {
     name: "Whisper Small (Q5)",
@@ -143,6 +146,17 @@ const PREVIEW_MODEL_META: Record<
       "Recommended — balanced multilingual Whisper, great for Turkish & English wake phrases.",
     expectedSizeLabel: "~181 MB",
     totalBytes: 190_085_487,
+  },
+  "moonshine-base-en": {
+    name: "Moonshine Base",
+    kind: "speech",
+    languageBadge: "English",
+    runtimeBadge: "Sherpa-ONNX",
+    recommended: false,
+    description:
+      "Fast, high-accuracy speech recognition with variable-length encoder (~80ms CPU).",
+    expectedSizeLabel: "~274 MB",
+    totalBytes: 286_929_760,
   },
   "moonshine-tiny-en": {
     name: "Moonshine Tiny",
@@ -165,16 +179,6 @@ const PREVIEW_MODEL_META: Record<
       "High-accuracy English-only Whisper with wake-phrase prompt conditioning & short-window speedup.",
     expectedSizeLabel: "~181 MB",
     totalBytes: 190_098_681,
-  },
-  "whisper-base-en": {
-    name: "Whisper Base EN (Q5)",
-    kind: "speech",
-    languageBadge: "English",
-    runtimeBadge: "Whisper.cpp",
-    recommended: false,
-    description: "Compact English-only Whisper with wake-phrase prompt conditioning.",
-    expectedSizeLabel: "~57 MB",
-    totalBytes: 59_721_011,
   },
   "whisper-base": {
     name: "Whisper Base (Q5)",
@@ -356,6 +360,11 @@ export const api = {
   getRunningApps: (): Promise<RunningAppInfo[]> =>
     isTauriRuntime() ? invoke<RunningAppInfo[]>("get_running_apps") : Promise.resolve([]),
 
+  installFfmpeg: (): Promise<SystemCapabilities> =>
+    isTauriRuntime()
+      ? invoke<SystemCapabilities>("install_ffmpeg")
+      : api.getCapabilities(),
+
   inspectStorage: (path: string): Promise<StorageInfo> =>
     isTauriRuntime()
       ? invoke<StorageInfo>("inspect_storage", { path })
@@ -409,7 +418,14 @@ export const api = {
   renameClip: (id: string, newTitle: string) => invoke<ClipEntry>("rename_clip", { id, newTitle }),
   deleteClip: (id: string) => invoke<void>("delete_clip", { id }),
   trimClip: (req: TrimRequest) => invoke<ClipEntry>("trim_clip", { req }),
-  getClipWaveform: (clipId: string) => invoke<ClipWaveform>("get_clip_waveform", { clipId }),
+  getClipAudioTracks: (clipId: string): Promise<AudioTrackInfo[]> =>
+    isTauriRuntime()
+      ? invoke<AudioTrackInfo[]>("get_clip_audio_tracks", { clipId })
+      : Promise.resolve([{ index: 0, label: "Mixed Audio", kind: "mixed" }]),
+  getClipWaveform: (clipId: string, trackIndex?: number) =>
+    invoke<ClipWaveform>("get_clip_waveform", { clipId, trackIndex: trackIndex ?? 0 }),
+  extractAudioTrackPreview: (clipId: string, trackIndex: number) =>
+    invoke<string>("extract_audio_track_preview", { clipId, trackIndex }),
   compressClipForDiscord: (clipId: string, targetSizeMb: number) =>
     invoke<ClipEntry>("compress_clip_for_discord", { clipId, targetSizeMb }),
   uploadClipToDiscord: (clipId: string) => invoke<string>("upload_clip_to_discord", { clipId }),

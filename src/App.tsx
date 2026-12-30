@@ -31,6 +31,7 @@ import type {
   AutoClipStatus,
   CaptureStatus,
   ClipEntry,
+  FfmpegDownloadProgress,
   ModelDownloadProgress,
   StorageInfo,
   SystemCapabilities,
@@ -69,6 +70,8 @@ export default function App() {
   const [autoStatus, setAutoStatus] = useState<AutoClipStatus | null>(null);
   const [aiModels, setAiModels] = useState<AiModelInfo[]>([]);
   const [modelDownloads, setModelDownloads] = useState<Record<string, ModelDownloadProgress>>({});
+  const [ffmpegInstalling, setFfmpegInstalling] = useState(false);
+  const [ffmpegProgress, setFfmpegProgress] = useState<FfmpegDownloadProgress | null>(null);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
   const pageRef = useRef<NavPage>(page);
@@ -192,6 +195,22 @@ export default function App() {
     }
   }, []);
 
+  const handleInstallFfmpeg = useCallback(async () => {
+    setFfmpegInstalling(true);
+    setFfmpegProgress({ stage: "downloading", downloadedBytes: 0, totalBytes: 0, percent: 0 });
+    try {
+      const caps = await api.installFfmpeg();
+      setCapabilities(caps);
+      await loadStatus();
+      notifyBanner("FFmpeg installed & ready");
+    } catch (e) {
+      notifyBanner(String(e), "err");
+    } finally {
+      setFfmpegInstalling(false);
+      setFfmpegProgress(null);
+    }
+  }, [loadStatus, notifyBanner]);
+
   useEffect(() => {
     (async () => {
       try {
@@ -247,6 +266,11 @@ export default function App() {
         }
       }
     );
+    const unsubFfmpeg = listen<FfmpegDownloadProgress>("ffmpeg:download-progress", (event) => {
+      if (event.payload && typeof event.payload === "object") {
+        setFfmpegProgress(event.payload);
+      }
+    });
     const unsubAuto = listen("autoclip:updated", () => {
       loadAutoStatus();
       if (pageRef.current === "settings") {
@@ -261,6 +285,7 @@ export default function App() {
       unsubStatus.then((fn) => fn());
       unsubIcons.then((fn) => fn());
       unsubProgress.then((fn) => fn());
+      unsubFfmpeg.then((fn) => fn());
       unsubAuto.then((fn) => fn());
     };
   }, [inspectStorage, loadAutoStatus, loadAiModels, loadClips, loadGameIcons, loadStatus, notifyBanner]);
@@ -888,6 +913,7 @@ export default function App() {
             gameIconPath={
               activeClip.sourceApp ? gameIcons[activeClip.sourceApp] ?? null : null
             }
+            gameIcons={gameIcons}
             settings={settings}
             favorite={favorites.has(activeClip.id)}
             onToggleFavorite={() => toggleFavorite(activeClip.id)}
@@ -935,6 +961,9 @@ export default function App() {
             capabilities={capabilities}
             storage={storage}
             busy={busy}
+            ffmpegInstalling={ffmpegInstalling}
+            ffmpegProgress={ffmpegProgress}
+            onInstallFfmpeg={handleInstallFfmpeg}
             onStartBuffer={handleStartBuffer}
             onStopBuffer={handleStopBuffer}
             onSaveClip={handleSaveClip}
@@ -981,6 +1010,9 @@ export default function App() {
             storage={storage}
             aiModels={aiModels}
             modelDownloads={modelDownloads}
+            ffmpegInstalling={ffmpegInstalling}
+            ffmpegProgress={ffmpegProgress}
+            onInstallFfmpeg={handleInstallFfmpeg}
             onSave={handleSaveSettings}
             onInspectStorage={inspectStorage}
             onRefreshApps={refreshRunningApps}

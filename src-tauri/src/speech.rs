@@ -56,13 +56,13 @@ pub struct SpeechModelSpec {
 
 pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
     SpeechModelSpec {
-        id: "moonshine-base-en",
-        name: "Moonshine Base",
-        short_label: "Moonshine Base (274 MB · Recommended)",
+        id: "whisper-base-en",
+        name: "Whisper Base EN (Q5)",
+        short_label: "Whisper Base EN (57 MB · Recommended)",
         language_badge: "English",
-        runtime: SpeechRuntimeKind::SherpaOnnx,
-        expected_size_label: "~274 MB",
-        description: "Recommended — fast, high-accuracy speech recognition with variable-length encoder (~80ms CPU).",
+        runtime: SpeechRuntimeKind::WhisperCpp,
+        expected_size_label: "~57 MB",
+        description: "Recommended — compact, fast English-only Whisper with wake-phrase prompt conditioning.",
         recommended: true,
     },
     SpeechModelSpec {
@@ -74,6 +74,16 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
         expected_size_label: "~181 MB",
         description: "Recommended — balanced multilingual Whisper, great for Turkish & English wake phrases.",
         recommended: true,
+    },
+    SpeechModelSpec {
+        id: "moonshine-base-en",
+        name: "Moonshine Base",
+        short_label: "Moonshine Base (274 MB)",
+        language_badge: "English",
+        runtime: SpeechRuntimeKind::SherpaOnnx,
+        expected_size_label: "~274 MB",
+        description: "Fast, high-accuracy speech recognition with variable-length encoder (~80ms CPU).",
+        recommended: false,
     },
     SpeechModelSpec {
         id: "moonshine-tiny-en",
@@ -93,16 +103,6 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
         runtime: SpeechRuntimeKind::WhisperCpp,
         expected_size_label: "~181 MB",
         description: "High-accuracy English-only Whisper with wake-phrase prompt conditioning & short-window speedup.",
-        recommended: false,
-    },
-    SpeechModelSpec {
-        id: "whisper-base-en",
-        name: "Whisper Base EN (Q5)",
-        short_label: "Whisper Base EN (57 MB · Lightweight)",
-        language_badge: "English",
-        runtime: SpeechRuntimeKind::WhisperCpp,
-        expected_size_label: "~57 MB",
-        description: "Compact English-only Whisper with wake-phrase prompt conditioning & fast decoding.",
         recommended: false,
     },
     SpeechModelSpec {
@@ -1590,8 +1590,8 @@ mod tests {
     }
 
     #[test]
-    fn model_catalog_prioritizes_moonshine_base_and_excludes_removed_models() {
-        assert_eq!(SPEECH_MODELS[0].id, "moonshine-base-en");
+    fn model_catalog_prioritizes_whisper_base_en_and_excludes_removed_models() {
+        assert_eq!(SPEECH_MODELS[0].id, "whisper-base-en");
         assert!(SPEECH_MODELS[0].recommended);
         assert_eq!(SPEECH_MODELS[1].id, "whisper-small");
         assert!(SPEECH_MODELS[1].recommended);

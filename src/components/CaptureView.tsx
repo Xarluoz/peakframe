@@ -3,6 +3,7 @@ import {
   Bell,
   Bookmark,
   Circle,
+  Download,
   FolderOpen,
   History,
   Play,
@@ -14,6 +15,7 @@ import { formatBytes, formatDuration } from "../api";
 import type {
   AppSettings,
   CaptureStatus,
+  FfmpegDownloadProgress,
   StorageInfo,
   SystemCapabilities,
 } from "../types";
@@ -24,6 +26,9 @@ interface CaptureViewProps {
   capabilities: SystemCapabilities | null;
   storage: StorageInfo | null;
   busy: boolean;
+  ffmpegInstalling: boolean;
+  ffmpegProgress: FfmpegDownloadProgress | null;
+  onInstallFfmpeg: () => Promise<void>;
   onStartBuffer: () => void;
   onStopBuffer: () => void;
   onSaveClip: () => void;
@@ -47,6 +52,9 @@ export function CaptureView({
   capabilities,
   storage,
   busy,
+  ffmpegInstalling,
+  ffmpegProgress,
+  onInstallFfmpeg,
   onStartBuffer,
   onStopBuffer,
   onSaveClip,
@@ -77,9 +85,35 @@ export function CaptureView({
       <div className="page-scroll">
         <div className="cards-grid">
           {capabilities && !capabilities.ffmpegFound && (
-            <div className="card-full alert-box">
-              <AlertTriangle size={15} />
-              FFmpeg not found on PATH.
+            <div className="card-full alert-box alert-box-action">
+              <div className="alert-box-row">
+                <span className="toolbar" style={{ gap: 8 }}>
+                  <AlertTriangle size={15} />
+                  <span>FFmpeg is not installed.</span>
+                </span>
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={ffmpegInstalling}
+                  onClick={onInstallFfmpeg}
+                >
+                  <Download size={13} />
+                  {ffmpegInstalling
+                    ? ffmpegProgress?.stage === "extracting"
+                      ? "Extracting..."
+                      : ffmpegProgress?.stage === "verifying"
+                        ? "Verifying..."
+                        : `Installing ${ffmpegProgress?.percent ?? 0}%`
+                    : "Install FFmpeg"}
+                </button>
+              </div>
+              {ffmpegInstalling && ffmpegProgress && (
+                <div className="download-progress-track">
+                  <div
+                    className="download-progress-fill"
+                    style={{ width: `${ffmpegProgress.percent}%` }}
+                  />
+                </div>
+              )}
             </div>
           )}
 

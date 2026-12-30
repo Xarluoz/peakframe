@@ -4,9 +4,9 @@ use crate::capture::CaptureManager;
 use crate::db::{self, ClipDb};
 use crate::ffmpeg;
 use crate::models::{
-    AiModelInfo, AppSettings, AutoClipStatus, CaptureStatus, ClipEntry, ClipWaveform,
-    ModelDownloadProgress, RunningAppInfo, SaveBehavior, StorageInfo, SystemCapabilities,
-    ToastPayload, TrimMode, TrimRequest, VoiceTestResult,
+    AiModelInfo, AppSettings, AudioTrackInfo, AutoClipStatus, CaptureStatus, ClipEntry,
+    ClipWaveform, ModelDownloadProgress, RunningAppInfo, SaveBehavior, StorageInfo,
+    SystemCapabilities, ToastPayload, TrimMode, TrimRequest, VoiceTestResult,
 };
 use crate::settings;
 use crate::windows_util;
@@ -332,15 +332,18 @@ pub fn update_settings(
         || prev.hotkeys.add_bookmark != new_settings.hotkeys.add_bookmark;
     let folder_changed =
         prev.storage.destination_folder != new_settings.storage.destination_folder;
-    let autostart_changed =
-        prev.capture.start_with_windows != new_settings.capture.start_with_windows;
+    let autostart_changed = prev.capture.start_with_windows != new_settings.capture.start_with_windows
+        || prev.capture.start_in_tray != new_settings.capture.start_in_tray;
     let speech_model_changed =
         prev.auto_clip.voice_command_model != new_settings.auto_clip.voice_command_model;
 
     *state.settings.lock() = new_settings.clone();
 
     if autostart_changed {
-        let _ = windows_util::set_auto_start_windows(new_settings.capture.start_with_windows);
+        let _ = windows_util::set_auto_start_windows(
+            new_settings.capture.start_with_windows,
+            new_settings.capture.start_in_tray,
+        );
     }
 
     if hotkeys_changed {
@@ -379,6 +382,7 @@ pub fn update_settings(
         || prev.capture.output_device != new_settings.capture.output_device
         || prev.capture.mic_muted != new_settings.capture.mic_muted
         || prev.capture.target_app != new_settings.capture.target_app
+        || prev.capture.target_apps != new_settings.capture.target_apps
         || prev.capture.hdr_to_sdr != new_settings.capture.hdr_to_sdr;
 
     if capture_changed {
@@ -417,6 +421,41 @@ pub fn get_system_capabilities(app: AppHandle, state: State<'_, AppState>) -> Sy
 }
 
 #[tauri::command]
+pub async fn install_ffmpeg(app: AppHandle) -> Result<SystemCapabilities, String> {
+    let app_c = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ffmpeg::install_ffmpeg_with_progress(&app_c)?;
+        let encoders = ffmpeg::detect_encoders();
+        let ddagrab_ok = ffmpeg::ddagrab_available();
+        let state = app_c.state::<AppState>();
+        {
+            let mut cap = state.capture.lock();
+            cap.detected_encoders = encoders.clone();
+            cap.ddagrab_ok = ddagrab_ok;
+        }
+        let (ffmpeg_found, ffmpeg_version) = ffmpeg::ffmpeg_version();
+        let ffprobe_found = ffmpeg::ffprobe_available();
+        let monitors = windows_util::enumerate_monitors(&app_c);
+        let input_devices = audio::list_input_devices();
+        let output_devices = audio::list_output_devices();
+        let running_apps = windows_util::list_running_apps();
+        Ok(SystemCapabilities {
+            ffmpeg_found,
+            ffprobe_found,
+            ffmpeg_version,
+            encoders,
+            ddagrab_available: ddagrab_ok,
+            monitors,
+            input_devices,
+            output_devices,
+            running_apps,
+        })
+    })
+    .await
+    .map_err(|e| format!("FFmpeg installation task failed: {e}"))?
+}
+
+#[tauri::command]
 pub fn get_running_apps() -> Vec<RunningAppInfo> {
     windows_util::list_running_apps()
 }
@@ -432,13 +471,44 @@ pub fn start_native_drag(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_clip_waveform(state: State<'_, AppState>, clip_id: String) -> Result<ClipWaveform, String> {
+pub fn get_clip_audio_tracks(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Vec<AudioTrackInfo>, String> {
     let clip = state
         .db
         .lock()
         .get_by_id(&clip_id)?
         .ok_or_else(|| "Clip not found.".to_string())?;
-    ffmpeg::extract_waveform_peaks(Path::new(&clip.file_path), 140)
+    Ok(ffmpeg::probe_audio_tracks(Path::new(&clip.file_path)))
+}
+
+#[tauri::command]
+pub fn get_clip_waveform(
+    state: State<'_, AppState>,
+    clip_id: String,
+    track_index: Option<u32>,
+) -> Result<ClipWaveform, String> {
+    let clip = state
+        .db
+        .lock()
+        .get_by_id(&clip_id)?
+        .ok_or_else(|| "Clip not found.".to_string())?;
+    ffmpeg::extract_waveform_peaks(Path::new(&clip.file_path), track_index.unwrap_or(0), 140)
+}
+
+#[tauri::command]
+pub fn extract_audio_track_preview(
+    state: State<'_, AppState>,
+    clip_id: String,
+    track_index: u32,
+) -> Result<String, String> {
+    let clip = state
+        .db
+        .lock()
+        .get_by_id(&clip_id)?
+        .ok_or_else(|| "Clip not found.".to_string())?;
+    ffmpeg::extract_audio_track_preview(Path::new(&clip.file_path), &clip.id, track_index)
 }
 
 #[tauri::command]
@@ -469,6 +539,7 @@ pub fn compress_clip_for_discord(
         target_size_mb: Some(target_mb),
         muted_audio_segments: Vec::new(),
         mute_all_audio: false,
+        audio_layer_edits: Vec::new(),
     };
     trim_clip(app, state, req)
 }
@@ -527,6 +598,7 @@ pub fn upload_clip_to_discord(
             target_size_mb: Some(9),
             muted_audio_segments: Vec::new(),
             mute_all_audio: false,
+            audio_layer_edits: Vec::new(),
         };
         let compressed =
             ffmpeg::trim_clip(Path::new(&source.file_path), source.audio_tracks, &req, &encoder)?;
