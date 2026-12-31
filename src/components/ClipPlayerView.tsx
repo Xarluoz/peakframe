@@ -8,7 +8,6 @@ import {
   ChevronUp,
   Copy,
   Download,
-  FileDown,
   Film,
   FolderOpen,
   Gamepad2,
@@ -44,6 +43,11 @@ import type {
   TrimRequest,
 } from "../types";
 import { formatTriggerLabel } from "./ClipCard";
+import {
+  CompressSizeControl,
+  formatMbValue,
+  validateTargetSizeInput,
+} from "./CompressSizeControl";
 
 interface ClipPlayerViewProps {
   clip: ClipEntry;
@@ -214,7 +218,7 @@ export function ClipPlayerView({
   const [verticalCrop, setVerticalCrop] = useState(false);
   const [captionText, setCaptionText] = useState("");
   const [captionPosition, setCaptionPosition] = useState<"bottom" | "top" | "center">("bottom");
-  const [targetSizeMb, setTargetSizeMb] = useState<number | null>(null);
+  const [targetSizeInput, setTargetSizeInput] = useState("");
   const [outputName, setOutputName] = useState(`${clip.title}_trim`);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -236,7 +240,7 @@ export function ClipPlayerView({
     setEditingTitle(false);
     setVerticalCrop(false);
     setCaptionText("");
-    setTargetSizeMb(null);
+    setTargetSizeInput("");
     setActiveTrackIndex(0);
     setLayerMenuOpen(false);
     setSoloActiveLayer(false);
@@ -730,11 +734,27 @@ export function ClipPlayerView({
   };
 
   const selectedDuration = Math.max(0, endSecs - startSecs);
-  const estimatedSize = targetSizeMb
-    ? targetSizeMb * 1024 * 1024
-    : duration > 0
-      ? Math.round((clip.fileSizeBytes * selectedDuration) / duration)
-      : 0;
+  const exportHasAudio =
+    clip.audioTracks > 0 && !(audioTracks.length <= 1 && Boolean(layerEdits[0]?.muted));
+  const targetSizeValidation = useMemo(
+    () =>
+      validateTargetSizeInput(
+        targetSizeInput,
+        clip.fileSizeBytes,
+        Math.max(0.5, selectedDuration),
+        exportHasAudio,
+        true
+      ),
+    [targetSizeInput, clip.fileSizeBytes, selectedDuration, exportHasAudio]
+  );
+  const targetSizeMb = targetSizeValidation.value;
+  const targetSizeError = targetSizeValidation.error;
+  const estimatedSize =
+    targetSizeMb !== null
+      ? targetSizeMb * 1024 * 1024
+      : duration > 0
+        ? Math.round((clip.fileSizeBytes * selectedDuration) / duration)
+        : 0;
   const playPct = duration > 0 ? (currentTime / duration) * 100 : 0;
   const startPct = duration > 0 ? (startSecs / duration) * 100 : 0;
   const endPct = duration > 0 ? (endSecs / duration) * 100 : 100;
@@ -1417,7 +1437,7 @@ export function ClipPlayerView({
 
               <button
                 className="btn btn-primary full-width"
-                disabled={saving || selectedDuration < 0.3}
+                disabled={saving || selectedDuration < 0.3 || Boolean(targetSizeError)}
                 onClick={submitTrim}
               >
                 <Download size={14} />
@@ -1490,19 +1510,36 @@ export function ClipPlayerView({
 
                 <div className="field">
                   <label>Target Size</label>
-                  <select
-                    className="select select-sm"
-                    value={targetSizeMb ?? ""}
-                    onChange={(e) =>
-                      setTargetSizeMb(e.target.value ? Number(e.target.value) : null)
-                    }
-                  >
-                    <option value="">Original</option>
-                    <option value="10">&lt;10 MB</option>
-                    <option value="25">&lt;25 MB</option>
-                  </select>
+                  <div className={`input-unit-wrap ${targetSizeError ? "has-error" : ""}`}>
+                    <input
+                      className="input input-sm"
+                      type="text"
+                      inputMode="decimal"
+                      value={targetSizeInput}
+                      onChange={(e) => setTargetSizeInput(e.target.value)}
+                      placeholder={
+                        clip.fileSizeBytes > 0
+                          ? `< ${formatMbValue(targetSizeValidation.originalMb)}`
+                          : "Original"
+                      }
+                      title={
+                        clip.fileSizeBytes > 0
+                          ? `Leave blank for original size, or enter a target smaller than ${formatMbValue(targetSizeValidation.originalMb)} MB`
+                          : "Leave blank for original size"
+                      }
+                    />
+                    <span className="input-unit">MB</span>
+                  </div>
                 </div>
               </div>
+
+              {targetSizeError ? (
+                <div className="field-error">{targetSizeError}</div>
+              ) : targetSizeMb !== null ? (
+                <div className="field-hint">
+                  Compress export to ≤ {formatMbValue(targetSizeMb)} MB
+                </div>
+              ) : null}
 
               <div className="field">
                 <label>Caption</label>
@@ -1541,24 +1578,14 @@ export function ClipPlayerView({
                   <Copy size={13} />
                   Copy File
                 </button>
-                <div className="action-row-2">
-                  <button
-                    className="btn btn-sm"
-                    disabled={exporting}
-                    onClick={() => runQuickCompress(10)}
-                  >
-                    <FileDown size={13} />
-                    &lt;10 MB
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    disabled={exporting}
-                    onClick={() => runQuickCompress(25)}
-                  >
-                    <FileDown size={13} />
-                    &lt;25 MB
-                  </button>
-                </div>
+                <CompressSizeControl
+                  clipId={clip.id}
+                  originalBytes={clip.fileSizeBytes}
+                  durationMs={clip.durationMs}
+                  hasAudio={clip.audioTracks > 0}
+                  disabled={exporting}
+                  onCompress={runQuickCompress}
+                />
                 <button
                   className="btn btn-sm full-width"
                   disabled={exporting}

@@ -22,6 +22,7 @@ import { api, formatBytes, formatDuration, isTauriRuntime, onPreviewEvent } from
 import { AutoClipView } from "./components/AutoClipView";
 import { CaptureView } from "./components/CaptureView";
 import { ClipPlayerView } from "./components/ClipPlayerView";
+import { formatMbValue } from "./components/CompressSizeControl";
 import { LibraryView } from "./components/LibraryView";
 import { SettingsView } from "./components/SettingsView";
 import { WelcomeSetupView } from "./components/WelcomeSetupView";
@@ -454,12 +455,12 @@ export default function App() {
 
   const handleCompressForDiscord = async (clip: ClipEntry, targetMb: number) => {
     try {
-      notifyBanner(`Compressing <${targetMb} MB...`);
+      notifyBanner(`Compressing to ≤${formatMbValue(targetMb)} MB...`);
       const result = await api.compressClipForDiscord(clip.id, targetMb);
       await loadClips();
       await api.copyClipToClipboard(result.filePath);
       setActiveClipId(result.id);
-      notifyBanner(`Copied (${formatBytes(result.fileSizeBytes)})`);
+      notifyBanner(`Compressed & copied (${formatBytes(result.fileSizeBytes)})`);
       return result;
     } catch (e) {
       notifyBanner(String(e), "err");

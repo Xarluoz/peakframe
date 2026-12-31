@@ -516,7 +516,7 @@ pub fn compress_clip_for_discord(
     app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
-    target_size_mb: u32,
+    target_size_mb: f64,
 ) -> Result<ClipEntry, String> {
     let source = state
         .db
@@ -524,7 +524,15 @@ pub fn compress_clip_for_discord(
         .get_by_id(&clip_id)?
         .ok_or_else(|| "Source clip not found.".to_string())?;
     let dur_secs = (source.duration_ms as f64 / 1000.0).max(0.5);
-    let target_mb = target_size_mb.clamp(5, 100);
+    let original_bytes = std::fs::metadata(&source.file_path)
+        .map(|m| m.len())
+        .unwrap_or(source.file_size_bytes);
+    let target_mb = ffmpeg::validate_target_size_mb(
+        target_size_mb,
+        original_bytes,
+        dur_secs,
+        source.audio_tracks > 0,
+    )?;
     let req = TrimRequest {
         clip_id: source.id.clone(),
         start_secs: 0.0,
@@ -532,7 +540,7 @@ pub fn compress_clip_for_discord(
         mode: TrimMode::AccurateReencode,
         save_behavior: SaveBehavior::NewCopy,
         mute_mic_track: false,
-        output_name: Some(format!("{}_{}MB", source.title, target_mb)),
+        output_name: Some(format!("{}_{}", source.title, ffmpeg::format_mb_tag(target_mb))),
         vertical_crop: false,
         caption_text: None,
         caption_position: None,
@@ -595,7 +603,7 @@ pub fn upload_clip_to_discord(
             vertical_crop: false,
             caption_text: None,
             caption_position: None,
-            target_size_mb: Some(9),
+            target_size_mb: Some(9.0),
             muted_audio_segments: Vec::new(),
             mute_all_audio: false,
             audio_layer_edits: Vec::new(),
@@ -854,6 +862,7 @@ pub fn trim_clip(
     let _ = app.emit("clips:updated", &new_entry);
 
     let dur_s = (new_entry.duration_ms as f64 / 1000.0).round() as u64;
+    let out_mb = new_entry.file_size_bytes as f64 / ffmpeg::BYTES_PER_MB;
     show_toast(
         &app,
         &state,
@@ -861,10 +870,16 @@ pub fn trim_clip(
             kind: "saved".to_string(),
             title: if req.save_behavior == SaveBehavior::Overwrite {
                 "Clip Updated".to_string()
+            } else if req.target_size_mb.is_some() {
+                "Compressed Copy Saved".to_string()
             } else {
                 "Trimmed Copy Saved".to_string()
             },
-            subtitle: format!("{} · {}s", new_entry.title, dur_s),
+            subtitle: if req.target_size_mb.is_some() {
+                format!("{} · {}", new_entry.title, ffmpeg::format_mb_display(out_mb))
+            } else {
+                format!("{} · {}s", new_entry.title, dur_s)
+            },
             duration_ms: cfg.notifications.duration_ms,
             play_sound: cfg.notifications.play_sound,
             sound_volume: cfg.notifications.sound_volume,

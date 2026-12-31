@@ -3,7 +3,6 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   Check,
   Copy,
-  FileDown,
   Film,
   FolderOpen,
   PanelRight,
@@ -19,6 +18,7 @@ import {
 import { formatBytes, formatDate, formatDuration } from "../api";
 import type { ClipEntry } from "../types";
 import { ClipCard, formatTriggerLabel } from "./ClipCard";
+import { CompressSizeControl } from "./CompressSizeControl";
 
 interface LibraryViewProps {
   clips: ClipEntry[];
@@ -380,26 +380,14 @@ export function LibraryView({
                   Trim & Edit
                 </button>
 
-                <div className="action-row-2">
-                  <button
-                    className="btn btn-sm"
-                    disabled={exporting}
-                    onClick={() => handleCompress(10)}
-                    title="Compress under 10 MB"
-                  >
-                    <FileDown size={13} />
-                    &lt;10 MB
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    disabled={exporting}
-                    onClick={() => handleCompress(25)}
-                    title="Compress under 25 MB"
-                  >
-                    <FileDown size={13} />
-                    &lt;25 MB
-                  </button>
-                </div>
+                <CompressSizeControl
+                  clipId={inspectedClip.id}
+                  originalBytes={inspectedClip.fileSizeBytes}
+                  durationMs={inspectedClip.durationMs}
+                  hasAudio={inspectedClip.audioTracks > 0}
+                  disabled={exporting}
+                  onCompress={handleCompress}
+                />
 
                 {hasDiscordWebhook && (
                   <button

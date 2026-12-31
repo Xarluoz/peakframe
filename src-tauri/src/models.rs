@@ -445,7 +445,7 @@ pub struct TrimRequest {
     #[serde(default)]
     pub caption_position: Option<String>, // "bottom" | "top" | "center"
     #[serde(default)]
-    pub target_size_mb: Option<u32>,
+    pub target_size_mb: Option<f64>,
     #[serde(default)]
     pub muted_audio_segments: Vec<AudioMuteSegment>,
     #[serde(default)]

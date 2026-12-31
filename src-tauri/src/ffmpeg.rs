@@ -334,10 +334,34 @@ pub fn encoder_args_kbps(
     fps: u32,
     hw_zero_copy: bool,
 ) -> Vec<String> {
-    let br_k = bitrate_kbps.clamp(250, 120_000);
+    encoder_args_kbps_inner(codec, bitrate_kbps, fps, hw_zero_copy, false)
+}
+
+pub fn encoder_args_target_kbps(codec: &str, bitrate_kbps: u32, fps: u32) -> Vec<String> {
+    encoder_args_kbps_inner(codec, bitrate_kbps, fps, false, true)
+}
+
+fn encoder_args_kbps_inner(
+    codec: &str,
+    bitrate_kbps: u32,
+    fps: u32,
+    hw_zero_copy: bool,
+    strict_size: bool,
+) -> Vec<String> {
+    let br_k = bitrate_kbps.clamp(64, 120_000);
     let br = format!("{br_k}k");
-    let maxrate = format!("{}k", br_k + (br_k / 3).max(400));
-    let bufsize = format!("{}k", br_k * 2);
+    let maxrate_k = if strict_size {
+        ((br_k as f64) * 1.15).round().max((br_k + 32) as f64) as u32
+    } else {
+        br_k + (br_k / 3).max(400)
+    };
+    let bufsize_k = if strict_size {
+        ((br_k as f64) * 1.5).round().max((br_k + 64) as f64) as u32
+    } else {
+        br_k * 2
+    };
+    let maxrate = format!("{maxrate_k}k");
+    let bufsize = format!("{bufsize_k}k");
     let gop = fps.max(15).to_string();
 
     let color_flags = vec![
@@ -749,15 +773,121 @@ fn escape_drawtext(text: &str) -> String {
         .replace('%', "\\%")
 }
 
-/// Calculates safe target video + audio bitrates (kbps) to fit comfortably under `target_mb`.
-pub fn calc_target_bitrates(duration_secs: f64, target_mb: u32) -> (u32, u32) {
+pub const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+pub const MIN_TARGET_SIZE_MB: f64 = 0.1;
+const TARGET_SIZE_SAFETY_FACTOR: f64 = 0.92;
+const KBITS_PER_MB: f64 = BYTES_PER_MB * 8.0 / 1000.0; // 8388.608 kbits (1 kbit = 1000 bits for FFmpeg)
+
+/// Formats a target MB value cleanly for filenames (e.g. 10.0 -> "10MB", 8.5 -> "8.5MB").
+pub fn format_mb_tag(mb: f64) -> String {
+    let s = format!("{:.2}", mb);
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}MB")
+}
+
+/// Formats an MB value cleanly for human-readable error/status messages.
+pub fn format_mb_display(mb: f64) -> String {
+    if mb < 1.0 {
+        format!("{:.2} MB", mb)
+    } else if (mb - mb.round()).abs() < 0.005 {
+        format!("{:.0} MB", mb.round())
+    } else if ((mb * 10.0) - (mb * 10.0).round()).abs() < 0.05 {
+        format!("{:.1} MB", mb)
+    } else {
+        format!("{:.2} MB", mb)
+    }
+}
+
+/// Minimum feasible target size (MB) for a clip of `duration_secs` to stay playable under H.264/AAC.
+pub fn min_feasible_target_mb(duration_secs: f64, has_audio: bool) -> f64 {
     let dur = duration_secs.max(1.0);
-    let audio_kbps: u32 = if target_mb <= 10 { 96 } else { 128 };
-    // Reserve 10% safety headroom for MP4 container & VBR peaks
-    let usable_kbits = (target_mb as f64) * 0.90 * 8.0 * 1024.0;
+    let min_total_kbps = if has_audio { 96.0 } else { 64.0 };
+    let raw_mb = (min_total_kbps * dur) / (KBITS_PER_MB * TARGET_SIZE_SAFETY_FACTOR);
+    let rounded_up = (raw_mb * 10.0).ceil() / 10.0;
+    rounded_up.max(MIN_TARGET_SIZE_MB)
+}
+
+/// Validates a user-entered target file size (MB) against the source file size and clip duration.
+pub fn validate_target_size_mb(
+    target_mb: f64,
+    original_bytes: u64,
+    duration_secs: f64,
+    has_audio: bool,
+) -> Result<f64, String> {
+    if !target_mb.is_finite() || target_mb <= 0.0 {
+        return Err("Target file size must be a positive number.".to_string());
+    }
+    if target_mb < MIN_TARGET_SIZE_MB {
+        return Err(format!(
+            "Target file size must be at least {:.1} MB.",
+            MIN_TARGET_SIZE_MB
+        ));
+    }
+    if original_bytes > 0 {
+        let original_mb = original_bytes as f64 / BYTES_PER_MB;
+        let target_bytes = (target_mb * BYTES_PER_MB).round() as u64;
+        if target_bytes >= original_bytes {
+            let mut target_label = format_mb_display(target_mb);
+            let mut orig_label = format_mb_display(original_mb);
+            if target_label == orig_label {
+                target_label = format!("{:.2} MB", target_mb);
+                orig_label = format!("{:.2} MB", original_mb);
+            }
+            return Err(format!(
+                "Target size ({target_label}) must be smaller than the original file size ({orig_label})."
+            ));
+        }
+        let min_feasible = min_feasible_target_mb(duration_secs, has_audio);
+        if min_feasible < original_mb && target_mb < min_feasible {
+            return Err(format!(
+                "Target size ({}) is too small for this clip's duration (minimum ~{}).",
+                format_mb_display(target_mb),
+                format_mb_display(min_feasible),
+            ));
+        }
+    }
+    Ok(target_mb)
+}
+
+/// Calculates safe target video + audio bitrates (kbps) to fit comfortably under `target_mb`.
+pub fn calc_target_bitrates(duration_secs: f64, target_mb: f64, has_audio: bool) -> (u32, u32) {
+    let dur = duration_secs.max(1.0);
+    // Reserve 8% safety headroom for MP4 container muxing overhead & VBR peaks
+    let usable_kbits = target_mb.max(MIN_TARGET_SIZE_MB) * KBITS_PER_MB * TARGET_SIZE_SAFETY_FACTOR;
     let total_kbps = usable_kbits / dur;
-    let video_kbps = (total_kbps - audio_kbps as f64).clamp(250.0, 20_000.0) as u32;
+    let audio_kbps: u32 = if !has_audio {
+        0
+    } else if total_kbps >= 4000.0 {
+        160
+    } else if total_kbps >= 1800.0 {
+        128
+    } else if total_kbps >= 900.0 {
+        96
+    } else if total_kbps >= 450.0 {
+        64
+    } else if total_kbps >= 220.0 {
+        48
+    } else {
+        32
+    };
+    let video_kbps = (total_kbps - audio_kbps as f64).clamp(64.0, 100_000.0) as u32;
     (video_kbps, audio_kbps)
+}
+
+fn push_target_scale_filter(vf_parts: &mut Vec<String>, video_kbps: u32, vertical_crop: bool) {
+    if video_kbps < 500 {
+        if vertical_crop {
+            vf_parts.push("scale=-2:min(ih\\,854)".to_string());
+        } else {
+            vf_parts.push("scale=-2:min(ih\\,480)".to_string());
+        }
+    } else if video_kbps < 1800 {
+        if vertical_crop {
+            vf_parts.push("scale=-2:min(ih\\,1280)".to_string());
+        } else {
+            vf_parts.push("scale=-2:min(ih\\,720)".to_string());
+        }
+    }
 }
 
 pub fn trim_clip(
@@ -770,6 +900,19 @@ pub fn trim_clip(
         return Err("End time must be greater than start time.".to_string());
     }
     let duration = req.end_secs - req.start_secs;
+    let has_audio_output = !req.mute_all_audio && audio_tracks > 0;
+    let validated_target_mb = if let Some(target_mb) = req.target_size_mb {
+        let original_bytes = std::fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
+        Some(validate_target_size_mb(
+            target_mb,
+            original_bytes,
+            duration,
+            has_audio_output,
+        )?)
+    } else {
+        None
+    };
+
     let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = input_path
         .file_stem()
@@ -784,7 +927,7 @@ pub fn trim_clip(
     let needs_video_reencode = req.mode == TrimMode::AccurateReencode
         || req.vertical_crop
         || has_caption
-        || req.target_size_mb.is_some();
+        || validated_target_mb.is_some();
 
     let audio_mute_filter = if req.mute_all_audio {
         None
@@ -802,8 +945,8 @@ pub fn trim_clip(
     let final_path = match req.save_behavior {
         SaveBehavior::Overwrite => input_path.to_path_buf(),
         SaveBehavior::NewCopy => {
-            let default_suffix = if let Some(mb) = req.target_size_mb {
-                format!("{stem}_{mb}MB")
+            let default_suffix = if let Some(mb) = validated_target_mb {
+                format!("{stem}_{}", format_mb_tag(mb))
             } else if req.vertical_crop {
                 format!("{stem}_9x16")
             } else {
@@ -826,46 +969,173 @@ pub fn trim_clip(
     };
 
     let temp_out = parent.join(format!(".pgc_trim_{}.mp4", uuid::Uuid::new_v4()));
-
-    let mut cmd = cmd_hidden("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-
     let start_str = format!("{:.3}", req.start_secs);
     let dur_str = format!("{:.3}", duration);
 
-    if has_layer_edits {
-        cmd.args(["-ss", &start_str, "-i"])
-            .arg(input_path)
-            .args(["-t", &dur_str]);
+    let (initial_video_kbps, initial_audio_kbps) = if let Some(target_mb) = validated_target_mb {
+        calc_target_bitrates(duration, target_mb, has_audio_output)
+    } else {
+        (22_000, 192)
+    };
 
-        let (fc, mapped_outputs, track_labels) = build_per_layer_audio_graph(
-            audio_tracks,
-            &probed_tracks,
-            &req.audio_layer_edits,
-            req.mute_mic_track,
-            req.target_size_mb.is_some(),
-            req.start_secs,
-            duration,
-        );
+    let mut current_video_kbps = initial_video_kbps;
+    let current_audio_kbps = initial_audio_kbps;
+    let max_attempts = if validated_target_mb.is_some() { 2 } else { 1 };
 
-        let mut vf_parts: Vec<String> = Vec::new();
-        let (video_kbps, audio_kbps) = if needs_video_reencode {
+    for attempt in 0..max_attempts {
+        let mut cmd = cmd_hidden("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+
+        if has_layer_edits {
+            cmd.args(["-ss", &start_str, "-i"])
+                .arg(input_path)
+                .args(["-t", &dur_str]);
+
+            let (fc, mapped_outputs, track_labels) = build_per_layer_audio_graph(
+                audio_tracks,
+                &probed_tracks,
+                &req.audio_layer_edits,
+                req.mute_mic_track,
+                validated_target_mb.is_some(),
+                req.start_secs,
+                duration,
+            );
+
+            let mut vf_parts: Vec<String> = Vec::new();
+            if needs_video_reencode {
+                if req.vertical_crop {
+                    vf_parts.push("crop=trunc(ih*9/32)*2:ih:(iw-trunc(ih*9/32)*2)/2:0".to_string());
+                }
+                if validated_target_mb.is_some() {
+                    push_target_scale_filter(&mut vf_parts, current_video_kbps, req.vertical_crop);
+                }
+                if let Some(cap) = req.caption_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let esc = escape_drawtext(cap);
+                    let y_expr = match req.caption_position.as_deref().unwrap_or("bottom") {
+                        "top" => "h*0.08",
+                        "center" => "(h-text_h)/2",
+                        _ => "h-text_h-h*0.09",
+                    };
+                    let font_path = if Path::new(r"C:\Windows\Fonts\segoeuib.ttf").exists() {
+                        "C\\:/Windows/Fonts/segoeuib.ttf"
+                    } else {
+                        "C\\:/Windows/Fonts/arialbd.ttf"
+                    };
+                    vf_parts.push(format!(
+                        "drawtext=fontfile='{font_path}':text='{esc}':fontsize=h*0.048:fontcolor=white:\
+                         borderw=3:bordercolor=black@0.85:shadowx=2:shadowy=2:shadowcolor=black@0.65:\
+                         x=(w-text_w)/2:y={y_expr}"
+                    ));
+                }
+            }
+
+            let full_fc = if !vf_parts.is_empty() {
+                format!("[0:v:0]{}[vout];{fc}", vf_parts.join(","))
+            } else {
+                fc
+            };
+
+            cmd.args(["-filter_complex", &full_fc]);
+            if !vf_parts.is_empty() {
+                cmd.args(["-map", "[vout]"]);
+            } else {
+                cmd.args(["-map", "0:v:0"]);
+            }
+            for label in &mapped_outputs {
+                cmd.args(["-map", label]);
+            }
+
+            if needs_video_reencode {
+                let enc = if validated_target_mb.is_some() {
+                    encoder_args_target_kbps(preferred_encoder, current_video_kbps, 60)
+                } else {
+                    encoder_args_kbps(preferred_encoder, current_video_kbps, 60, false)
+                };
+                cmd.args(&enc);
+            } else {
+                cmd.args(["-c:v", "copy", "-avoid_negative_ts", "make_zero"]);
+            }
+
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{current_audio_kbps}k")]);
+            for (out_idx, name) in track_labels.iter().enumerate() {
+                cmd.args([
+                    &format!("-metadata:s:a:{out_idx}"),
+                    &format!("handler_name={name}"),
+                    &format!("-metadata:s:a:{out_idx}"),
+                    &format!("title={name}"),
+                ]);
+            }
+            cmd.args(["-movflags", "+faststart"]);
+        } else if !needs_video_reencode {
+            cmd.args(["-ss", &start_str, "-i"])
+                .arg(input_path)
+                .args(["-t", &dur_str]);
+            if req.mute_all_audio {
+                cmd.args(["-map", "0:v:0", "-c:v", "copy", "-an"]);
+            } else {
+                if req.mute_mic_track && audio_tracks >= 3 {
+                    cmd.args(["-map", "0:v:0", "-map", "0:a:1"]);
+                } else if req.mute_mic_track && audio_tracks == 2 {
+                    cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+                } else if audio_mute_filter.is_some() {
+                    cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
+                } else {
+                    cmd.args(["-map", "0"]);
+                }
+
+                if let Some(ref af) = audio_mute_filter {
+                    cmd.args([
+                        "-c:v",
+                        "copy",
+                        "-filter:a",
+                        af.as_str(),
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                    ]);
+                } else {
+                    cmd.args(["-c", "copy"]);
+                }
+            }
+            cmd.args([
+                "-avoid_negative_ts",
+                "make_zero",
+                "-movflags",
+                "+faststart",
+            ]);
+        } else {
+            cmd.args(["-ss", &start_str, "-i"])
+                .arg(input_path)
+                .args(["-t", &dur_str]);
+
+            // For size-target compression, keep only Track 0 (Mixed) to save audio bitrate!
+            if req.mute_all_audio {
+                cmd.args(["-map", "0:v:0"]);
+            } else if validated_target_mb.is_some() {
+                if req.mute_mic_track && audio_tracks >= 3 {
+                    cmd.args(["-map", "0:v:0", "-map", "0:a:1?"]);
+                } else {
+                    cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
+                }
+            } else if req.mute_mic_track && audio_tracks >= 3 {
+                cmd.args(["-map", "0:v:0", "-map", "0:a:1"]);
+            } else if req.mute_mic_track && audio_tracks == 2 {
+                cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+            } else {
+                cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
+            }
+
+            // Build video filter chain: 9:16 crop -> auto-scale for tight size targets -> caption drawtext
+            let mut vf_parts: Vec<String> = Vec::new();
             if req.vertical_crop {
                 vf_parts.push("crop=trunc(ih*9/32)*2:ih:(iw-trunc(ih*9/32)*2)/2:0".to_string());
             }
-            let (vk, ak) = if let Some(target_mb) = req.target_size_mb {
-                let (vk, ak) = calc_target_bitrates(duration, target_mb);
-                if vk < 2200 {
-                    if req.vertical_crop {
-                        vf_parts.push("scale=-2:min(ih\\,1280)".to_string());
-                    } else {
-                        vf_parts.push("scale=-2:min(ih\\,720)".to_string());
-                    }
-                }
-                (vk, ak)
-            } else {
-                (22_000, 192)
-            };
+
+            if validated_target_mb.is_some() {
+                push_target_scale_filter(&mut vf_parts, current_video_kbps, req.vertical_crop);
+            }
+
             if let Some(cap) = req.caption_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let esc = escape_drawtext(cap);
                 let y_expr = match req.caption_position.as_deref().unwrap_or("bottom") {
@@ -884,175 +1154,70 @@ pub fn trim_clip(
                      x=(w-text_w)/2:y={y_expr}"
                 ));
             }
-            (vk, ak)
-        } else {
-            (22_000, 192)
-        };
 
-        let full_fc = if !vf_parts.is_empty() {
-            format!("[0:v:0]{}[vout];{fc}", vf_parts.join(","))
-        } else {
-            fc
-        };
-
-        cmd.args(["-filter_complex", &full_fc]);
-        if !vf_parts.is_empty() {
-            cmd.args(["-map", "[vout]"]);
-        } else {
-            cmd.args(["-map", "0:v:0"]);
-        }
-        for label in &mapped_outputs {
-            cmd.args(["-map", label]);
-        }
-
-        if needs_video_reencode {
-            let enc = encoder_args_kbps(preferred_encoder, video_kbps, 60, false);
-            cmd.args(&enc);
-        } else {
-            cmd.args(["-c:v", "copy", "-avoid_negative_ts", "make_zero"]);
-        }
-
-        cmd.args(["-c:a", "aac", "-b:a", &format!("{audio_kbps}k")]);
-        for (out_idx, name) in track_labels.iter().enumerate() {
-            cmd.args([
-                &format!("-metadata:s:a:{out_idx}"),
-                &format!("handler_name={name}"),
-                &format!("-metadata:s:a:{out_idx}"),
-                &format!("title={name}"),
-            ]);
-        }
-        cmd.args(["-movflags", "+faststart"]);
-    } else if !needs_video_reencode {
-        cmd.args(["-ss", &start_str, "-i"])
-            .arg(input_path)
-            .args(["-t", &dur_str]);
-        if req.mute_all_audio {
-            cmd.args(["-map", "0:v:0", "-c:v", "copy", "-an"]);
-        } else {
-            if req.mute_mic_track && audio_tracks >= 3 {
-                cmd.args(["-map", "0:v:0", "-map", "0:a:1"]);
-            } else if req.mute_mic_track && audio_tracks == 2 {
-                cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
-            } else if audio_mute_filter.is_some() {
-                cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
-            } else {
-                cmd.args(["-map", "0"]);
+            if !vf_parts.is_empty() {
+                cmd.args(["-vf", &vf_parts.join(",")]);
             }
 
-            if let Some(ref af) = audio_mute_filter {
+            let enc = if validated_target_mb.is_some() {
+                encoder_args_target_kbps(preferred_encoder, current_video_kbps, 60)
+            } else {
+                encoder_args_kbps(preferred_encoder, current_video_kbps, 60, false)
+            };
+            cmd.args(&enc);
+            if req.mute_all_audio || audio_tracks == 0 {
+                cmd.args(["-an", "-movflags", "+faststart"]);
+            } else {
+                if let Some(ref af) = audio_mute_filter {
+                    cmd.args(["-filter:a", af.as_str()]);
+                }
                 cmd.args([
-                    "-c:v",
-                    "copy",
-                    "-filter:a",
-                    af.as_str(),
                     "-c:a",
                     "aac",
                     "-b:a",
-                    "192k",
+                    &format!("{}k", current_audio_kbps.max(32)),
+                    "-movflags",
+                    "+faststart",
                 ]);
-            } else {
-                cmd.args(["-c", "copy"]);
             }
         }
-        cmd.args([
-            "-avoid_negative_ts",
-            "make_zero",
-            "-movflags",
-            "+faststart",
-        ]);
-    } else {
-        cmd.args(["-ss", &start_str, "-i"])
-            .arg(input_path)
-            .args(["-t", &dur_str]);
 
-        // For Discord size-target compression, keep only Track 0 (Mixed) to save audio bitrate!
-        if req.mute_all_audio {
-            cmd.args(["-map", "0:v:0"]);
-        } else if req.target_size_mb.is_some() {
-            if req.mute_mic_track && audio_tracks >= 3 {
-                cmd.args(["-map", "0:v:0", "-map", "0:a:1?"]);
-            } else {
-                cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
-            }
-        } else if req.mute_mic_track && audio_tracks >= 3 {
-            cmd.args(["-map", "0:v:0", "-map", "0:a:1"]);
-        } else if req.mute_mic_track && audio_tracks == 2 {
-            cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
-        } else {
-            cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
+        cmd.arg(&temp_out);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run ffmpeg trim: {e}"))?;
+
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&temp_out);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Trim failed: {}", stderr.trim()));
         }
 
-        // Build video filter chain: 9:16 crop -> auto-scale for tight size targets -> caption drawtext
-        let mut vf_parts: Vec<String> = Vec::new();
-        if req.vertical_crop {
-            vf_parts.push("crop=trunc(ih*9/32)*2:ih:(iw-trunc(ih*9/32)*2)/2:0".to_string());
-        }
-
-        let (video_kbps, audio_kbps) = if let Some(target_mb) = req.target_size_mb {
-            let (vk, ak) = calc_target_bitrates(duration, target_mb);
-            if vk < 2200 {
-                if req.vertical_crop {
-                    vf_parts.push("scale=-2:min(ih\\,1280)".to_string());
-                } else {
-                    vf_parts.push("scale=-2:min(ih\\,720)".to_string());
+        // Closed-loop overshoot guard: if single-pass VBR exceeded the user's target MB,
+        // compute exact overshoot ratio and retry once with proportionally tighter video bitrate.
+        if let Some(target_mb) = validated_target_mb {
+            let target_bytes = (target_mb * BYTES_PER_MB).round() as u64;
+            if attempt + 1 < max_attempts {
+                if let Ok(meta) = std::fs::metadata(&temp_out) {
+                    let actual_bytes = meta.len();
+                    if actual_bytes > target_bytes && current_video_kbps > 64 {
+                        let audio_bytes = if has_audio_output {
+                            (current_audio_kbps as f64) * 1000.0 / 8.0 * duration
+                        } else {
+                            0.0
+                        };
+                        let desired_video_bytes =
+                            ((target_bytes as f64) * 0.93 - audio_bytes).max((target_bytes as f64) * 0.35);
+                        let actual_video_bytes = ((actual_bytes as f64) - audio_bytes).max(1.0);
+                        let scale = (desired_video_bytes / actual_video_bytes).clamp(0.35, 0.92);
+                        current_video_kbps =
+                            ((current_video_kbps as f64) * scale).round().max(64.0) as u32;
+                        continue;
+                    }
                 }
             }
-            (vk, ak)
-        } else {
-            (22_000, 192)
-        };
-
-        if let Some(cap) = req.caption_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let esc = escape_drawtext(cap);
-            let y_expr = match req.caption_position.as_deref().unwrap_or("bottom") {
-                "top" => "h*0.08",
-                "center" => "(h-text_h)/2",
-                _ => "h-text_h-h*0.09",
-            };
-            let font_path = if Path::new(r"C:\Windows\Fonts\segoeuib.ttf").exists() {
-                "C\\:/Windows/Fonts/segoeuib.ttf"
-            } else {
-                "C\\:/Windows/Fonts/arialbd.ttf"
-            };
-            vf_parts.push(format!(
-                "drawtext=fontfile='{font_path}':text='{esc}':fontsize=h*0.048:fontcolor=white:\
-                 borderw=3:bordercolor=black@0.85:shadowx=2:shadowy=2:shadowcolor=black@0.65:\
-                 x=(w-text_w)/2:y={y_expr}"
-            ));
         }
-
-        if !vf_parts.is_empty() {
-            cmd.args(["-vf", &vf_parts.join(",")]);
-        }
-
-        let enc = encoder_args_kbps(preferred_encoder, video_kbps, 60, false);
-        cmd.args(&enc);
-        if req.mute_all_audio {
-            cmd.args(["-an", "-movflags", "+faststart"]);
-        } else {
-            if let Some(ref af) = audio_mute_filter {
-                cmd.args(["-filter:a", af.as_str()]);
-            }
-            cmd.args([
-                "-c:a",
-                "aac",
-                "-b:a",
-                &format!("{audio_kbps}k"),
-                "-movflags",
-                "+faststart",
-            ]);
-        }
-    }
-
-    cmd.arg(&temp_out);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run ffmpeg trim: {e}"))?;
-
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&temp_out);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Trim failed: {}", stderr.trim()));
+        break;
     }
 
     if req.save_behavior == SaveBehavior::Overwrite {
@@ -1273,14 +1438,48 @@ mod tests {
 
     #[test]
     fn target_size_bitrate_calculation_fits_budget() {
-        let (vk10, ak10) = calc_target_bitrates(30.0, 10);
-        // 30s at 10MB budget -> ~2457 kbps total -> ~2361 kbps video + 96 kbps audio
-        assert_eq!(ak10, 96);
-        assert!(vk10 > 2000 && vk10 < 2500);
+        let (vk10, ak10) = calc_target_bitrates(30.0, 10.0, true);
+        // 30s at 10MB budget -> ~2572 kbps total -> ~2444 kbps video + 128 kbps audio
+        assert_eq!(ak10, 128);
+        assert!(vk10 > 2200 && vk10 < 2600);
 
-        let (vk25, ak25) = calc_target_bitrates(30.0, 25);
-        assert_eq!(ak25, 128);
-        assert!(vk25 > 5500 && vk25 < 6500);
+        let (vk25, ak25) = calc_target_bitrates(30.0, 25.0, true);
+        assert_eq!(ak25, 160);
+        assert!(vk25 > 6000 && vk25 < 6500);
+
+        // Fractional small target scales audio down cleanly
+        let (vk_small, ak_small) = calc_target_bitrates(30.0, 1.5, true);
+        assert_eq!(ak_small, 48);
+        assert!(vk_small >= 300 && vk_small < 400);
+
+        // Muted audio allocates 100% of bitrate budget to video
+        let (vk_muted, ak_muted) = calc_target_bitrates(30.0, 10.0, false);
+        assert_eq!(ak_muted, 0);
+        assert!(vk_muted > vk10);
+    }
+
+    #[test]
+    fn validate_target_size_enforces_original_and_bounds() {
+        let orig_20mb = (20.0 * BYTES_PER_MB) as u64;
+        assert!(validate_target_size_mb(12.5, orig_20mb, 30.0, true).is_ok());
+        assert!(validate_target_size_mb(19.9, orig_20mb, 30.0, true).is_ok());
+        assert!(validate_target_size_mb(20.0, orig_20mb, 30.0, true).is_err());
+        assert!(validate_target_size_mb(25.0, orig_20mb, 30.0, true).is_err());
+        assert!(validate_target_size_mb(0.0, orig_20mb, 30.0, true).is_err());
+        assert!(validate_target_size_mb(-5.0, orig_20mb, 30.0, true).is_err());
+        assert!(validate_target_size_mb(0.05, orig_20mb, 30.0, true).is_err());
+        assert!(validate_target_size_mb(f64::NAN, orig_20mb, 30.0, true).is_err());
+        // 10 minute clip cannot realistically compress into 1 MB
+        assert!(validate_target_size_mb(1.0, (200.0 * BYTES_PER_MB) as u64, 600.0, true).is_err());
+        // Large clip compressed to > 100 MB (no longer capped at 100 MB)
+        assert!(validate_target_size_mb(150.0, (300.0 * BYTES_PER_MB) as u64, 120.0, true).is_ok());
+    }
+
+    #[test]
+    fn formats_mb_tags_cleanly() {
+        assert_eq!(format_mb_tag(10.0), "10MB");
+        assert_eq!(format_mb_tag(8.5), "8.5MB");
+        assert_eq!(format_mb_tag(12.25), "12.25MB");
     }
 
     #[test]

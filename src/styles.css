@@ -3567,6 +3567,125 @@ select:focus-visible,
   text-align: right;
 }
 
+/* Custom Target Size Compression Control */
+.compress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.compress-box-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.compress-box-header .tnum {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.compress-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.compress-input-row .input-unit-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.compress-input-row .btn {
+  flex-shrink: 0;
+  padding: 0 10px;
+}
+
+.input-unit-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.input-unit-wrap .input {
+  width: 100%;
+  padding-right: 34px;
+  font-variant-numeric: tabular-nums;
+}
+
+.input-unit-wrap.has-error .input {
+  border-color: var(--danger);
+}
+
+.input-unit-wrap.has-error .input:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
+.input-unit {
+  position: absolute;
+  right: 9px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  pointer-events: none;
+  user-select: none;
+}
+
+.compress-presets {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.compress-preset-chip {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.12s var(--ease), border-color 0.12s var(--ease), color 0.12s var(--ease);
+}
+
+.compress-preset-chip:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-hover);
+  color: var(--text);
+}
+
+.compress-preset-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: #e9d5ff;
+}
+
+.compress-preset-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.field-error {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #fca5a5;
+  font-variant-numeric: tabular-nums;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .onboard-slide,
   .onboard-keycap-btn.recording {
